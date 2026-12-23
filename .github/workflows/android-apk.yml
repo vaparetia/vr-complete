@@ -15,8 +15,6 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v7
         with:
-          repository: brunodpoliveira/vr-complete
-          ref: 63c8f98bfabf6987c1a6260faceebbde652c9b8c
           fetch-depth: 0
 
       - name: Fix a type the Android compiler rejects
