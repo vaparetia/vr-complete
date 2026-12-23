@@ -15,7 +15,14 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v7
         with:
+          repository: brunodpoliveira/vr-complete
+          ref: 63c8f98bfabf6987c1a6260faceebbde652c9b8c
           fetch-depth: 0
+
+      - name: Fix a type the Android compiler rejects
+        run: |
+          sed -i 's/std::to_string(fs::last_write_time(zip, ec).time_since_epoch().count());/std::to_string(static_cast<long long>(fs::last_write_time(zip, ec).time_since_epoch().count()));/' src/host/main.cpp
+          grep -q 'static_cast<long long>(fs::last_write_time' src/host/main.cpp
 
       - name: Set up Java
         uses: actions/setup-java@v6
