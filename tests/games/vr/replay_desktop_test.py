@@ -7,20 +7,25 @@ import sys
 import tempfile
 
 
-binary, regions = (Path(arg).resolve() for arg in sys.argv[1:])
+binary, regions = (Path(arg).resolve() for arg in sys.argv[1:3])
 
 
-def run_session(events, bootstrap="10:resize,20:1,30:tab,300:1,600:up-tab"):
+def run_session(events, bootstrap="10:resize,20:1,30:tab,300:1,600:up-tab", filtered=False, show_fps=True):
     with tempfile.TemporaryDirectory(prefix="vr-replay-") as directory:
         data = Path(directory)
         for region in regions.glob("*.bin"):
             (data / region.name).symlink_to(region)
         (data / "settings.ini").write_text(
-            "renderer_3d = 0\nlive_monitor = 0\nscale = 1\nfps = 60\n", encoding="utf-8")
+            "renderer_3d = 0\nlive_monitor = 0\nscale = 1\nfps = 60\n" +
+            (f"screen_filter = 2\ncrt_colours = 1\nshow_fps = {int(show_fps)}\n" if filtered else ""),
+            encoding="utf-8")
         env = {key: value for key, value in os.environ.items() if not key.startswith("M1_")}
         env.update(
             M1_HIDDEN="1", M1_NO_GPU_RENDERER="1", SDL_RENDER_DRIVER="software",
             SDL_AUDIO_DRIVER="dummy", M1_QUIT_AFTER="200000", M1_EVENTS_MS=events)
+        if filtered:
+            del env["M1_NO_GPU_RENDERER"]
+            env["SDL_RENDER_DRIVER"] = "gpu"
         if bootstrap:
             env["M1_EVENTS_AT"] = bootstrap
         try:
@@ -31,6 +36,8 @@ def run_session(events, bootstrap="10:resize,20:1,30:tab,300:1,600:up-tab"):
             raise AssertionError((error.stderr or b"").decode()) from error
         assert result.returncode == 0, result.stderr
         assert "replay failed" not in result.stderr.lower(), result.stderr
+        if filtered:
+            assert "CRT colours, brightness and gamma: not on this renderer" not in result.stderr, result.stderr
         samples = [tuple(map(int, row)) for row in re.findall(
             r"replay player=1 position=(\d+) speed=[\d.]+ paused=(\d) "
             r"elapsed_ms=\d+ length=(\d+)", result.stderr)]
@@ -38,6 +45,86 @@ def run_session(events, bootstrap="10:resize,20:1,30:tab,300:1,600:up-tab"):
             r"player=1 phase=([0-9a-f]+) .*machine_frame=(\d+)", result.stderr)]
         return samples, live, result.stderr
 
+
+def paused_steps():
+    samples, _, log = run_session(
+        "3500:p,3520:down,3540:return,5700:left,5900:space,6000:status,"
+        "6100:left,6200:status,6300:left,6400:status,6500:right,6600:status,"
+        "6700:dpadleft,6800:status,7800:status,"
+        "7900:space,7900:left,8900:status,"
+        "9000:space,9100:home,9100:space,9200:left,9300:status,9400:close",
+        bootstrap="10:resize,15:testpads,20:1,30:tab,300:1,600:up-tab")
+    assert len(samples) == 8, log
+    end = samples[0][0]
+    assert 2 < end < samples[0][2] and samples[0][1] == 1, log
+    assert [sample[:2] for sample in samples[1:6]] == [
+        (end - 1, 1), (end - 2, 1), (end - 1, 1), (end - 2, 1), (end - 2, 1)
+    ], log
+    assert 0 < samples[6][0] < end - 2 and samples[6][1] == 0, log
+    assert samples[7][:2] == (0, 1), log
+
+
+def entry_rewind():
+    for action in ("left", "dpadleft"):
+        samples, _, log = run_session(
+            f"3500:p,3520:down,3540:return,6000:status,6100:{action},"
+            "6400:status,6700:status,6800:close",
+            bootstrap="10:resize,15:testpads,20:1,30:tab,300:1,600:up-tab")
+        assert len(samples) == 3, log
+        end = samples[0][2]
+        assert samples[0][:2] == (end, 1), log
+        assert 0 < samples[2][0] < samples[1][0] < end - 1, log
+        assert samples[1][1] == samples[2][1] == 0, log
+
+
+def boundary_directions():
+    samples, _, log = run_session(
+        "3500:p,3520:down,3540:return,3600:home,3700:up,3800:up,"
+        "13000:status,13100:down,13200:down,14000:status,"
+        "14100:left,14400:status,14500:up,14600:up,22000:status,22500:status,"
+        "22600:down,22650:down,22700:dpadright,23000:status,23200:close",
+        bootstrap="10:resize,15:testpads,20:1,30:tab,300:1,600:up-tab")
+    assert len(samples) == 6, log
+    end = samples[0][2]
+    assert end > 20 and samples[0][:2] == samples[1][:2] == (end, 1), log
+    assert 0 < samples[2][0] < end - 1 and samples[2][1] == 0, log
+    assert samples[3][:2] == samples[4][:2] == (0, 1), log
+    assert 1 < samples[5][0] < end and samples[5][1] == 0, log
+    audio = [int(value) for value in re.findall(
+        r"two cabinets: audio paused=-?\d+ queued=-?\d+ speed=[\d.]+ replay=(\d+)", log)]
+    assert audio == [0, 0, 1, 0, 0, 1], log
+
+
+if sys.argv[3:] == ["--filtered-composition"]:
+    for show_fps in (False, True):
+        samples, _, log = run_session(
+            "3500:p,3520:down,3540:return,6000:status,6100:left,6200:f4,6600:status,"
+            "6700:escape,6800:status,7000:escape,7400:status,7600:close",
+            filtered=True, show_fps=show_fps)
+        assert len(samples) == 4 and samples[0][2] > 0, log
+        menus = re.findall(r"two cabinets: status frame=\d+ .*menu=(\d+)", log)
+        assert menus[-2:] == ["1", "0"], log
+        assert "two cabinets: free camera on" in log, log
+        assert "unsupported ROM font character" not in log, log
+    print("Replay, menu, FPS and toast: filtered composition completes with the GPU renderer")
+    sys.exit(0)
+
+if sys.argv[3:] == ["--boundary-controls"]:
+    boundary_directions()
+    print("Replay: keyboard and controller resume continuous playback after boundary holds")
+    sys.exit(0)
+
+entry_rewind()
+if sys.argv[3:] == ["--entry-rewind"]:
+    print("Replay: keyboard and controller start continuous rewind immediately after entry")
+    sys.exit(0)
+
+paused_steps()
+if sys.argv[3:] == ["--paused-steps"]:
+    print("Replay: paused keyboard and controller steps stay paused; reverse playback still works")
+    sys.exit(0)
+
+boundary_directions()
 
 samples, live, log = run_session(
     "3500:p,3520:down,3540:return,3600:home,3700:status,"
@@ -81,7 +168,7 @@ samples, live, log = run_session(
     "3500:p,3520:down,3540:return,6000:status,6100:left,7100:status,10100:status,10200:space,11000:status,"
     "11100:down,11200:down,11300:down,11400:status,"
     "11500:up,11600:up,11700:up,11800:up,11900:up,12000:status,"
-    "12100:left,12200:left,13000:status,13100:right,14500:status,"
+    "12050:space,12100:left,12200:left,13000:status,13100:right,14500:status,"
     "14600:right,16000:status,16100:p,16150:return,16500:status,17000:close")
 assert len(samples) == 9 and len(live) == 10, log
 assert samples[0][0] == samples[0][2] and samples[0][1] == 1, log

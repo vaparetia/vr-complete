@@ -19,7 +19,7 @@ struct menu_item
 	bool info = false;                    // a line of text: not selectable
 	std::function<void()> clear;          // Delete / Y: back to none (a key or button binding)
 	bool heading = false;                 // a section's title (with info: not selectable)
-	bool sub = false;                     // a row belonging to the one above it (indented)
+	bool sub = false;                     // a row belonging to the one above it
 	std::function<std::string()> below;   // a line under the row when not empty (a mistake to put right)
 	bool separated = false;               // extra space before this row
 };
@@ -37,6 +37,14 @@ struct menu_image
 	std::vector<uint8_t> rgba;             // Straight-alpha RGBA pixels.
 };
 
+struct menu_title_images
+{
+	menu_image paused, menu;
+	std::array<menu_image, 95> options;   // ASCII 0x20-0x5f; unavailable glyphs are empty.
+	std::array<menu_image, 95> descriptions; // ASCII 0x20-0x7e.
+	std::array<menu_image, 95> replay_options; // Option glyphs retaining their original black pixels.
+};
+
 class game_menu
 {
 public:
@@ -44,17 +52,20 @@ public:
 	~game_menu();
 	// Loads the fonts and the document from assets_dir; false if they aren't there.
 	bool init(SDL_Window *win, SDL_Renderer *ren, const std::string &assets_dir,
-		menu_image replay_wheel = {});
+		menu_image replay_wheel = {}, menu_title_images titles = {});
 	bool ready() const;
 	void set_footer(const std::string &text);
 	enum class toast_side { right, left };
 	void toast(const std::string &text, double seconds = 4,
 		toast_side side = toast_side::right);   // a temporary notice over the game ("": gone)
-	void set_fps(const std::string &text);      // the small FPS at the top right; empty hides it   // the small line at the bottom right (version and date)
+	bool toast_visible() const { return !m_open && (m_toast_until || m_toast_wait > 0); }
+	void set_fps(const std::string &text);      // the small FPS beside the HUD; empty hides it
+	bool fps_visible() const { return !m_open && !m_fps.empty(); }
 	enum class notice_style { banner, notification, progress };
 	bool set_notice(const std::string &text, bool over_menu = false,
 		notice_style style = notice_style::banner);  // persistent status; empty hides it, false if its element is missing
 	bool set_replay_progress(double fraction, const std::string &speed, const std::string &elapsed, const std::string &duration);
+	void set_picture_aspect(float aspect) { m_picture_aspect = aspect; }
 	bool set_replay_inputs(float steering, float accelerator, float brake);
 	void clear_replay_inputs();
 	void toggle_replay_inputs();
@@ -76,13 +87,16 @@ public:
 
 	// Takes the event if the menu is open; true when it was used.
 	bool handle_event(const SDL_Event &e);
-	// The menu uses window pixels; an optional game-picture rectangle anchors and scales the HUD.
-	void render(const SDL_FRect *game_viewport = nullptr);
+	enum class render_layer { all, effects, other };
+	// The menu uses picture pixels; an optional game-picture rectangle anchors and scales the HUD.
+	void render(const SDL_FRect *game_viewport = nullptr, render_layer layer = render_layer::all,
+		const SDL_FRect *fps_viewport = nullptr);
 
 	struct impl;
 private:
 	std::unique_ptr<impl> m;
 	bool m_open = false;
+	float m_picture_aspect = 0;
 	std::string m_fps;
 	std::string m_notice;
 	bool m_notice_over_menu = false;
@@ -107,6 +121,8 @@ private:
 	void stop_text_capture();
 	void build();                         // the current page into the document
 	void show_help();                     // the selected item's help under the items
+	bool update_rom_font_layout();
+	bool update_replay_font_layout(float dp_ratio, float overlay_scale);
 	void scroll_to_selected();
 	void move(int d);
 	void select(int i, bool scroll = true);   // (scroll false: the pointer's row, in view already)

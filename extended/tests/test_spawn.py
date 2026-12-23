@@ -83,3 +83,33 @@ def test_replace_entities_can_leave_the_checkpoint_gantries_out(romset_zip):
     out = replace_entities(ents, line, checkpoints(rs, 0), line, (0, 50, 120, 200), lambda x, z: 7.0, gantries=False)
     assert not [e for e in out if e.handler in CHECKPOINT_GANTRIES]
     assert sum(e.handler == START_GANTRY for e in out) == 1 and sum(e.handler == MINIMAP for e in out) == 1
+
+
+def test_a_fitted_checkpoint_gantry_stands_over_the_whole_road():
+    """GitHub issue 8, report 4: a gantry of a 32X course stands at the middle of the tarmac, with the narrowest list whose posts
+    stand GATE_CLEAR outside it (Highland: posts 10 units inside the road before), and the widest list when none is wide
+    enough."""
+    from vrtools.arcade.spawn import CHECKPOINT_POSTS, GATE_CLEAR, fit_gantry
+    assert fit_gantry(-12.0, 18.0) == (3.0, 0xFDC0B3)             # Highland's second checkpoint: 30 units of road
+    assert fit_gantry(-8.0, 8.0) == (0.0, 0xFDC133)
+    assert fit_gantry(-15.5, 13.0) == (-1.25, 0xFDC0B3)
+    assert fit_gantry(-30.0, 30.0) == (0.0, 0xFDC1B3)
+    for left, right in ((-5.0, 5.0), (-14.0, 14.0), (-20.0, 10.0)):
+        lat, objlist = fit_gantry(left, right)
+        assert CHECKPOINT_POSTS[objlist] >= (right - left) / 2 + GATE_CLEAR
+
+
+def test_with_a_road_the_start_gantry_stands_at_the_middle_square_to_it(romset_zip):
+    """GitHub issue 8, report 5: on a 32X course (`road` given) the start gantry stands at the middle of the tarmac at the start
+    line, square to the road. Before, it took the host's offset and angle: on Sand Park its right post stood 10.5 units
+    inside the road, 4.7 degrees off square."""
+    from vrtools.arcade.spawn import _relative
+    rs = RomSet.from_zip(romset_zip)
+    line = road_centreline(road_lines(rs, course_entry_at(rs, 1))[:1])         # Bay Bridge: the host of Sand Park
+    ents = decode_spawn_list(rs, ORIGINALS[1].spawn_table)
+    out = replace_entities(ents, line, checkpoints(rs, 1), line, (0, 50, 120, 200), lambda x, z: 7.0, gantries=False,
+                           road=lambda k: (-8.25, 31.25))
+    start = next(e for e in out if e.handler == START_GANTRY)
+    k, lateral, _, dyaw = _relative(start, line)
+    assert abs(lateral - 11.5) < 0.5
+    assert min(dyaw, 0x10000 - dyaw) < 0x40                                  # (square: under 0.4 degrees)

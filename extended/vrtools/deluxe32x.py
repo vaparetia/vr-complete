@@ -7,8 +7,10 @@ The Stock car is in no other version. The format, read from the ROM on 2026-11-3
   16-bit numbers. A unit is 1 mm, y is up, and the front of a car is at -z;
 - then the faces as records, to the end word 0C00. A record has a flag word, a colour word and 1 to 4 point references
   (the point's number times 16). The high byte of the flags is the link: 0 a new face with all its points, 2, 4 or 6 a
-  face that starts from an edge of the face before (EDGE). Bit 0 of the flags: a triangle. Bit 5: three more words follow
-  (they look like a dither pattern, and this reader does not use them);
+  face that starts from an edge of the face before (EDGE). Bit 0 of the flags: a triangle. Bit 5: three more words follow,
+  a normal for a light (no face of a course has it). Bit 4: the face is drawn from its front only. Bits 1 to 3: how the
+  32X sorts the face (SORT_RANK). These meanings are from the renderer of VirtuaRacingDeluxeEnhanced (`src/hle.c`,
+  `draw_model`, `emit`, `sort_depth`), read for GitHub issue 8, report 5;
 - the high byte of the colour word is an entry of a palette of 256 colour words (bit 15 the priority, then 5 bits of
   blue, of green and of red). The models have their shades in the entries: there is no light at run time.
 
@@ -109,7 +111,8 @@ def _car_at(data: bytes, name: str) -> int:
     return CARS[name] + _shift(data, "CARS")
 
 
-def _records(data: bytes, base: int):
+def _records(data: bytes, base: int, headers: list | None = None):
+    """(points, records) of the model at `base`. With `headers`, the flag word of each record goes into that list too."""
     count, again = struct.unpack_from(">2H", data, base)
     # (the second word is the point count again in a car model. In a piece of a course it is a smaller number, whose
     # meaning is not known. A piece of a course can have 3 points only.)
@@ -131,6 +134,8 @@ def _records(data: bytes, base: int):
             raise DeluxeError(f"the model at {base:#x} has a record with a wrong point reference at {at:#x}")
         at += 4 + 2 * n + (6 if flags & 0x20 else 0)
         records.append((link, colour >> 8, tuple(r // 16 for r in refs)))
+        if headers is not None:
+            headers.append(flags)
         if len(records) > 4000:
             raise DeluxeError(f"the model at {base:#x} has no end word")
     return points, records
@@ -441,13 +446,46 @@ LANE_NEAR = 60.0      # (arcade units, about metres) a left-out lane whose each 
 # the racing line, and the branch that the line does not take was a verge. That branch is a fork now, as the forks of a
 # custom track (report 24): the player can drive both branches on road. On Highland: the island after the river bend
 # (sections 211 to 216 beside the main sections 95 to 100: the line takes the main sections) and the island and the
-# divider before the bridge (217 to 225 beside 108 to 116: the line takes the flagged sections). The pit lane and the other
-# route of the fork of Sand Park are not splits.
+# divider before the bridge (217 to 225 beside 108 to 116: the line takes the flagged sections). The two ROMs have the
+# same sections on Highland.
 SPLIT_SECTIONS = {"HIGHLAND": ((211, 216), (217, 225))}
+# On Sand Park (GitHub issue 8, report 3): the shortcut across the middle, from the second split line of the game to the
+# main section 172 of the Japan ROM. It is 884 units long, and the main route there is 1,018 (the line takes the main
+# sections). Before, it was not ground, and a wall stood where it leaves the road. The two ROMs number its sections in
+# different ways (Japan: 198 to 235 beside 135 to 172, USA: 191 to 225 beside 131 to 165). In both, the shortcut is the
+# flagged sections whose main sections are the second split line and after it.
+SHORTCUTS = frozenset({"SAND PARK"})
+# The pit lane of Sand Park (GitHub issue 8, report 5): a road beside the main sections 3 to 6, after the start line, with an
+# island under the building between it and the main road (Japan: sections 236 to 239, USA: 226 to 229). The 32X has no pit
+# stop on it, but a car can drive on it. As a lane (`_near_lanes`) it was ground, but the scans of the builder stop at the
+# island: no collision quad covered it, and a wall stood across each of its ends. Now it is a fork. In both ROMs it is the
+# flagged sections whose main sections come before the second split line.
+PIT_LANE_FORKS = frozenset({"SAND PARK"})
 
 
-def _split_branches(name: str, centres: list, owner: list, used: set, line, index) -> list:
-    """For each split of the course `name` (SPLIT_SECTIONS): (the fork (`custom.fork_line`: line, split point, join point),
+def split_sections(data: bytes, name: str) -> tuple:
+    """The splits of the course `name`: (first, last) for each one, the flagged sections of its other branch
+    (SPLIT_SECTIONS, the pit lane of a course of PIT_LANE_FORKS, and the shortcut of a course of SHORTCUTS)."""
+    out = SPLIT_SECTIONS.get(name, ())
+    if name in SHORTCUTS or name in PIT_LANE_FORKS:
+        _, owner = course_sections(data, name)
+        second = min(p.section for p in road_polygons(data, name) if p.timing == TIMING_SPLIT_TWO and owner[p.section] == p.section)
+        runs = (("pit lane", PIT_LANE_FORKS, lambda m: m < second), ("shortcut", SHORTCUTS, lambda m: m >= second))
+        for what, courses, wanted in runs:            # (in the order of the lap: the pit lane, then the shortcut)
+            if name not in courses:
+                continue
+            branch = [k for k in range(len(owner)) if owner[k] != k and wanted(owner[k])]
+            if not branch or branch != list(range(branch[0], branch[-1] + 1)):
+                raise DeluxeError(f"{name}: the sections of the {what} ({branch}) are not one run")
+            out += ((branch[0], branch[-1]),)
+    return out
+
+
+FORK_END_TRIES = 3          # (`_split_branches`: the ends of a fork line go out by up to 2 more main sections)
+
+
+def _split_branches(name: str, splits: tuple, centres: list, owner: list, used: set, line, index) -> list:
+    """For each split `splits` of the course `name` (`split_sections`): (the fork (`custom.fork_line`: line, split point, join point),
     the sections of the branch that the racing line does not take). That branch is the flagged sections or their main
     sections, the one with fewer sections under the line (`used`). The line of the fork is the centres of its sections in
     the order of their main sections, from the point of `line` at the main section before the branch to the point at the
@@ -455,19 +493,26 @@ def _split_branches(name: str, centres: list, owner: list, used: set, line, inde
     import numpy as np
     from vrtools import custom
     out = []
-    for first, last in SPLIT_SECTIONS.get(name, ()):
+    for first, last in splits:
         flagged = sorted(range(first, last + 1), key=lambda k: owner[k])
         mains = [owner[k] for k in flagged]
         if any(owner[k] == k for k in flagged) or mains != list(range(min(mains), max(mains) + 1)):
             raise DeluxeError(f"{name}: the sections {first} to {last} are not one branch beside the main route")
         branch = flagged if len(used & set(flagged)) < len(used & set(mains)) else mains
-        ends = [np.array(centres[m]) / LOGIC_UNITS for m in (min(mains) - 1, max(mains) + 1)]
-        ends = [line[int(np.argmin(np.hypot(line[:, 0] - e[0], line[:, 1] - e[1])))] for e in ends]
-        pts = [ends[0]] + [np.array(centres[k]) / LOGIC_UNITS for k in branch] + [ends[1]]
-        try:
-            fork = custom.fork_line(np.array(pts), index, line, f"{name}, the split of sections {first} to {last}")
-        except custom.CustomError as e:
-            raise DeluxeError(str(e)) from None
+        # The ends: the line at the main section before the branch and at the one after it. GitHub issue 8, report 5: from
+        # there, the line of the Sand Park pit lane cut the tips of the island beside it (points off the ground). Then the
+        # ends go one main section farther out, up to FORK_END_TRIES times, and the line comes in at a smaller angle.
+        for more in range(FORK_END_TRIES):
+            ends = [np.array(centres[m]) / LOGIC_UNITS for m in (min(mains) - 1 - more, max(mains) + 1 + more)]
+            ends = [line[int(np.argmin(np.hypot(line[:, 0] - e[0], line[:, 1] - e[1])))] for e in ends]
+            pts = [ends[0]] + [np.array(centres[k]) / LOGIC_UNITS for k in branch] + [ends[1]]
+            try:
+                fork = custom.fork_line(np.array(pts), index, line, f"{name}, the split of sections {first} to {last}")
+                break
+            except custom.CustomError as e:
+                error = e
+        else:
+            raise DeluxeError(str(error)) from None
         out.append((fork, frozenset(branch)))
     return out
 
@@ -476,8 +521,8 @@ def _near_lanes(left_out: list, fine) -> list:
     """The polygons of `left_out` (a second route that the racing line does not go over) that join the ground: each group
     of connected polygons whose each polygon is within LANE_NEAR of the racing line `fine`. This is a lane beside the
     route, as the pit lane of Highland and the grass between it and the road (report D6 of docs/ROADMAP.md: without
-    it a wall stood at each edge of that grass). A route that goes away from the line, as the other route of the fork
-    of Sand Park, stays out: the arcade game has one road. The road of such a lane joins as a verge (`course_source`)."""
+    it a wall stood at each edge of that grass). A route that goes away from the line stays out, unless it is a split
+    (`split_sections`: the shortcut of Sand Park). The road of such a lane joins as a verge (`course_source`)."""
     import numpy as np
     parent = list(range(len(left_out)))
 
@@ -502,6 +547,109 @@ def _near_lanes(left_out: list, fine) -> list:
     return [p for k, p in enumerate(left_out) if root(k) not in far_groups]
 
 
+# vr-complete (GitHub issue 8, report 5: lines that flicker, window bands that break up). The 32X sorts each face by a mode of
+# its header (bits 1 to 3): 0 the average depth of its corners, 2 the nearest, 4 the farthest, 6, 8 and 10 the farthest plus
+# 24, 16 and 36. So a face that lies on another face comes after it when its mode gives a nearer depth: on Sand Park 1,150
+# road lines and strips (mode 4) lie on road faces of mode 8. The arcade sorts each face by its farthest corner, with no
+# bias, and a line that crosses the edge of its road face then sorted behind the next road face for some places of the
+# camera. SORT_RANK puts the modes in the order the 32X draws coplanar faces (first the lowest).
+SORT_RANK = {10: 0, 6: 1, 8: 2, 4: 3, 0: 4, 2: 5}
+DECAL_PLANE = 0.05          # (arcade units) a face lies on another face when each of its corners is this near its plane
+DECAL_INSET = 0.01          # each piece of a cut face goes in by this much, so its corners are inside the face under it
+DECAL_COVER = 0.98          # a face is cut only where the faces under it cover this part of its area or more
+
+
+def _plane(p):
+    """The unit normal (Newell) and the offset of the plane of the polygon `p` (k, 3)."""
+    import numpy as np
+    n = np.zeros(3)
+    for a, b in zip(p, np.roll(p, -1, axis=0)):
+        n += ((a[1] - b[1]) * (a[2] + b[2]), (a[2] - b[2]) * (a[0] + b[0]), (a[0] - b[0]) * (a[1] + b[1]))
+    length = float(np.linalg.norm(n))
+    return (n / length, float(n @ p.mean(0)) / length) if length > 1e-9 else (None, 0.0)
+
+
+def _area(p, n) -> float:
+    import numpy as np
+    return 0.5 * abs(float(sum(np.cross(a, b) for a, b in zip(p, np.roll(p, -1, axis=0))) @ n))
+
+
+def _clip_convex(subject, clip, n):
+    """The part of the polygon `subject` inside the convex polygon `clip` (both in one plane of normal `n`), in the order of
+    `subject` (Sutherland and Hodgman)."""
+    import numpy as np
+    turn = 1.0 if float(np.cross(clip[1] - clip[0], clip[2] - clip[1]) @ n) >= 0 else -1.0
+    out = list(subject)
+    for a, b in zip(clip, np.roll(clip, -1, axis=0)):
+        if not out:
+            break
+        inside = lambda v: turn * float(np.cross(b - a, v - a) @ n) >= -1e-9
+        pts, out = out, []
+        for k, v in enumerate(pts):
+            w = pts[k - 1]
+            if inside(v):
+                if not inside(w):
+                    out.append(_crossing(w, v, a, b, n))
+                out.append(v)
+            elif inside(w):
+                out.append(_crossing(w, v, a, b, n))
+    return np.array(out) if len(out) >= 3 else None
+
+
+def _crossing(w, v, a, b, n):
+    import numpy as np
+    side = lambda x: float(np.cross(b - a, x - a) @ n)
+    sw, sv = side(w), side(v)
+    return w + (v - w) * (sw / (sw - sv)) if sw != sv else v
+
+
+def _convex(p, n) -> bool:
+    import numpy as np
+    s = [float(np.cross(b - a, c - b) @ n) for a, b, c in zip(p, np.roll(p, -1, axis=0), np.roll(p, -2, axis=0))]
+    return all(v >= -1e-9 for v in s) or all(v <= 1e-9 for v in s)
+
+
+def cut_on_faces(faces: list) -> tuple[list, int]:
+    """Each face (corners (k, 3), palette entry, SORT_RANK of its mode) that lies on faces the 32X draws before it, cut into
+    one piece on each of them and each piece moved in by DECAL_INSET. A piece is then inside one face under it, so its
+    farthest corner is nearer than the farthest corner of that face, and the arcade draws it after that face as the 32X
+    does. A face that the faces under it do not cover (DECAL_COVER) stays whole. Returns (faces as (corners, entry), the
+    count of faces cut)."""
+    import numpy as np
+    planes = [_plane(p) for p, _, _ in faces]
+    cells: dict = {}
+    for i, (p, _, _) in enumerate(faces):
+        lo, hi = p[:, [0, 2]].min(0) // 16, p[:, [0, 2]].max(0) // 16
+        for gx in range(int(lo[0]), int(hi[0]) + 1):
+            for gz in range(int(lo[1]), int(hi[1]) + 1):
+                cells.setdefault((gx, gz), []).append(i)
+    out, cut = [], 0
+    for i, (p, entry, rank) in enumerate(faces):
+        n, _ = planes[i]
+        lo, hi = p[:, [0, 2]].min(0) // 16, p[:, [0, 2]].max(0) // 16
+        near = {j for gx in range(int(lo[0]), int(hi[0]) + 1) for gz in range(int(lo[1]), int(hi[1]) + 1) for j in cells.get((gx, gz), ())}
+        pieces = []
+        if n is not None:
+            for j in sorted(near):
+                q, base, rank_q = faces[j]
+                m, d = planes[j]
+                if j == i or rank_q >= rank or m is None or abs(float(n @ m)) < 0.999 or np.abs(p @ m - d).max() > DECAL_PLANE \
+                        or not _convex(q, m):
+                    continue
+                piece = _clip_convex(list(p), q, m)
+                if piece is not None and _area(piece, n) > 1e-4:
+                    pieces.append(piece)
+        if pieces and sum(_area(s, n) for s in pieces) >= DECAL_COVER * _area(p, n):
+            cut += 1
+            for s in pieces:
+                c = s.mean(0)
+                d = np.linalg.norm(s - c, axis=1)[:, None]
+                out.append((c + (s - c) * np.maximum(0.0, 1.0 - DECAL_INSET / np.maximum(d, 1e-9)), entry))
+        else:
+            out.append((p, entry))
+    return out, cut
+
+
 def course_source(data: bytes, name: str):
     """The course `name` (a name of COURSES) in the shape of a `ps2.course.Ps2Course`, for `convert.ps2course.convert` and
     `arcade.ps2entry.convert_ps2_course` (`coursekit.make_course` makes it).
@@ -509,24 +657,35 @@ def course_source(data: bytes, name: str):
     What the cars see is the game's own road data (docs/ROADMAP.md, M13 step 6): the ground is the road polygons of the
     main route with their heights and surface types, a wall stands at each edge of that ground, the line is the racing
     line of the game from the start and finish line, and the two checkpoints are the two split lines of the game. The
-    pit lanes and the other route of a fork are not a part of the ground: the arcade game has one road. The other branch
-    of a split around an island (SPLIT_SECTIONS) is a fork of the course, as a fork of a custom track. What the player
+    pit lanes are a part of the ground only near the line (`_near_lanes`). The other branch of a split (`split_sections`: an
+    island of Highland, the pit lane and the shortcut of Sand Park) is a fork of the course, as a fork of a custom track. What the player
     sees is the ground models, as before."""
     import numpy as np
     from vrtools import coursekit
     from vrtools.convert.ps2course import _TriIndex
     _, grid, pal = next(c for c in COURSES if c[0] == name)
-    tris, entries = [], []
+    faces = []
     for cell in struct.unpack_from(">1024I", data, grid):
         if cell == EMPTY_CELL:
             continue
-        points, records = _records(data, cell - ROM_AT)
-        for corners, entry in _faces(records):
+        headers = []
+        points, records = _records(data, cell - ROM_AT, headers)
+        for (corners, entry), flags in zip(_faces(records), headers):
             p = [tuple(c / COURSE_UNITS for c in points[i]) for i in corners]
-            for k in range(1, len(p) - 1):              # a fan
-                if len({p[0], p[k], p[k + 1]}) == 3:
-                    tris.append((p[0], p[k], p[k + 1]))
-                    entries.append(entry)
+            p = [v for k, v in enumerate(p) if v != p[k - 1]]               # (a corner given two times)
+            if len(p) >= 3:
+                faces.append((np.array(p, dtype=float), entry, SORT_RANK.get(flags & 0x0E, SORT_RANK[0])))
+    faces, cut = cut_on_faces(faces)            # (GitHub issue 8, report 5: a line on its road face comes after it)
+    tris, entries = [], []
+    for p, entry in faces:
+        p = [tuple(float(v) for v in c) for c in p]
+        # A fan. The corners go the other way (GitHub issue 8): with `one_sided` the arcade draws each face from one side
+        # only, as the 32X does. Drawn from both sides, a face seen from its back came in front of nearer faces (the
+        # arcade has no depth buffer): dark bands over the high road of Highland, and pieces of it that went away.
+        for k in range(1, len(p) - 1):
+            if len({p[0], p[k], p[k + 1]}) == 3:
+                tris.append((p[0], p[k + 1], p[k]))
+                entries.append(entry)
     tris, entries = np.array(tris, dtype=float), np.array(entries)
     # the ground of the cars: the road polygons
     scale = np.array([1 / LOGIC_UNITS, 1 / LOGIC_HEIGHTS, 1 / LOGIC_UNITS])
@@ -550,12 +709,14 @@ def course_source(data: bytes, name: str):
     main = [k for k in range(len(centres)) if owner[k] == k]
     line, fine = coursekit.round_line(np.array([(x, z) for x, z, _ in racing_line(data, name)]) / LOGIC_UNITS)
     # The ground: the polygons of the main route, and a second route (a flag of the polygon) only where the racing line
-    # goes over it. Highland has such a lane beside its long straight. A pit lane and the other route of a fork stay out.
+    # goes over it. Highland has such a lane beside its long straight. A pit lane joins only near the line (`_near_lanes`),
+    # and the other route of a fork only as a split (`split_sections`).
     all_tris, _, all_sections = triangles(every)
     all_index = _TriIndex(all_tris)
     used = {int(all_sections[i]) for x, z in fine for i, _ in all_index.at(float(x), float(z))}
-    # The other branch of a split (SPLIT_SECTIONS) is a part of the ground, with its road as road: it is a fork.
-    split = {k for first, last in SPLIT_SECTIONS.get(name, ()) for k in range(first, last + 1)}
+    # The other branch of a split (`split_sections`) is a part of the ground, with its road as road: it is a fork.
+    splits = split_sections(data, name)
+    split = {k for first, last in splits for k in range(first, last + 1)}
     polygons = [p for p in every if not p.flags & 6 or p.section in used or p.section in split]
     lane = _near_lanes([p for p in every if p.flags & 6 and p.section not in used and p.section not in split], fine)
     # The road of such a lane is a verge (it slows the car, as grass does), not road: as road it joined the road band of
@@ -567,7 +728,7 @@ def course_source(data: bytes, name: str):
     ground, tarmac, sections = triangles(polygons, lane_road)
     # The road of a fork: the road of the branch that the line does not take, nearer to the line of the fork than to the
     # racing line (the road where the two branches meet stays the road of the course).
-    split_branches = _split_branches(name, centres, owner, used, line, _TriIndex(ground))
+    split_branches = _split_branches(name, splits, centres, owner, used, line, _TriIndex(ground))
     forks = [fork for fork, _ in split_branches]
     fork_ground = np.zeros(len(ground), dtype=bool)
     middle = ground[:, :, [0, 2]].mean(1)
@@ -583,13 +744,15 @@ def course_source(data: bytes, name: str):
         course = coursekit.make_course(name, tris, entries, palette(data, pal), ground, tarmac, line,
                                        [np.array(centres[k]) / LOGIC_UNITS for k in gate_sections],
                                        start_height=start_grid(data, name)[0][1] / LOGIC_HEIGHTS,
-                                       forks=[f for f, _, _ in forks], fork_ground=fork_ground)
+                                       forks=[f for f, _, _ in forks], fork_ground=fork_ground, one_sided=True)
     except coursekit.CourseError as e:
         raise DeluxeError(str(e)) from None
+    course.flat_scenery = True           # (convert.ps2course.scenery: unlit, and no faces thinned. GitHub issue 8, report 5)
     course.steady_middle = True          # (convert.ps2course.build_lap: the line of the builder is the racing line of the game)
     course.deluxe_props = turning_props(data, name)     # (arcade.ps2entry: frame objects, or the first frame in the cells)
     from vrtools import deluxe32x_sky
     course.deluxe_sky = deluxe32x_sky.undither(deluxe32x_sky.plane(data, version(data), name))   # (convert.ps2course.panorama)
     course.deluxe_report = {**course.source_report, "road_polygons": len(polygons), "sections": len(main), "split_sections": gate_sections,
-                            "forks": [(len(f), a, b) for f, a, b in forks], "fork_road_triangles": int(fork_ground.sum())}
+                            "forks": [(len(f), a, b) for f, a, b in forks], "fork_road_triangles": int(fork_ground.sum()),
+                            "faces_cut_on_faces": cut}
     return course

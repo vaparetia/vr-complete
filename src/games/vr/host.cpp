@@ -4,6 +4,7 @@
 #include "../../host/game_host.h"
 #include "autopilot.h"
 #include "championship.h"
+#include "../../host/raytrace_quality.h"
 #include "../../host/race_replay.h"
 #include "controls.h"
 #include "gameplay.h"
@@ -14,6 +15,7 @@
 #include "time_of_day.h"
 #include <random>
 #include "replay.h"
+#include "rankings.h"
 #include "../../machine/linked_pair.h"
 #include <algorithm>
 #include <optional>
@@ -119,6 +121,105 @@ class host final : public game_host, public replay_support
 {
 public:
 	replay_support *replay() override { return this; }
+	menu_title_images menu_titles() override
+	{
+		if (!ctx) {
+			fprintf(stderr, "VR: menu title font requested before host initialization\n");
+			return {};
+		}
+		const auto &rom = ctx->machine.maincpu_rom();
+		// The bank loaded into character tiles 0x400 onward for FF870D's 2x3 text.
+		constexpr size_t font = 0x1003000;
+		// Palette lines 8 onward, used by that bank's tiles.
+		constexpr size_t palette = 0x1007d88;
+		constexpr size_t glyph_bytes = 6 * 32;
+		// The 0x83 text bank and its palette line, used by the live monitor captions.
+		constexpr size_t option_font = 0x1000178;
+		constexpr size_t option_palette = 0x10088f0;
+		// Single-tile text and the palette used by the FROM label.
+		constexpr size_t description_font = 0x1009898;
+		constexpr size_t description_palette = 0x1007c88;
+		if (rom.size() < font + (size_t('z') - 0x20 + 1) * glyph_bytes ||
+			rom.size() < palette + 5 * 32 ||
+			rom.size() < option_font + 64 * 64 || rom.size() < option_palette + 32 ||
+			rom.size() < description_font + 95 * 32 || rom.size() < description_palette + 32) {
+			fprintf(stderr, "VR: menu title font or palette is missing from the data ROM\n");
+			return {};
+		}
+		const auto glyph = [&](unsigned char character) {
+			menu_image image{16, 24, {}};
+			image.rgba.resize(size_t(image.width) * image.height * 4);
+			for (int y = 0; y < image.height; y++) {
+				for (int x = 0; x < image.width; x++) {
+					const size_t tile = size_t(y / 8) * 2 + size_t(x / 8);
+					const size_t offset = font + (size_t(character) - 0x20) * glyph_bytes +
+						tile * 32 + size_t(y % 8) * 4 + size_t(x % 8 / 4) * 2;
+					const uint16_t bits = uint16_t(rom[offset] | (uint16_t(rom[offset + 1]) << 8));
+					const int pen = (bits >> (12 - (x % 4) * 4)) & 0xf;
+					const size_t pixel = (size_t(y) * image.width + x) * 4;
+					if (pen) {
+						const size_t code = 0x400 + (size_t(character) - 0x20) * 6 + tile;
+						const size_t color_offset = palette + ((code >> 7) - 8) * 32 + size_t(pen) * 2;
+						const uint16_t color = uint16_t(rom[color_offset] | (uint16_t(rom[color_offset + 1]) << 8));
+						for (int channel = 0; channel < 3; channel++) {
+							const uint8_t value = pal5bit((color >> (channel * 5)) & 31);
+							image.rgba[pixel + channel] = color & 0x8000 ? value : value >> 1;
+						}
+						image.rgba[pixel + 3] = 255;
+					}
+				}
+			}
+			return image;
+		};
+		menu_title_images images;
+		const auto small_glyph = [&](int c, int height, size_t base, size_t colors) {
+			menu_image image{8, height, std::vector<uint8_t>(size_t(8 * height * 4))};
+			for (int y = 0; y < image.height; y++)
+				for (int x = 0; x < image.width; x++) {
+					const size_t offset = base + size_t(c - 0x20) * size_t(height / 8) * 32 +
+						size_t(y / 8) * 32 + size_t(y % 8) * 4 + size_t(x / 4) * 2;
+					const uint16_t bits = uint16_t(rom[offset] | (uint16_t(rom[offset + 1]) << 8));
+					const int pen = (bits >> (12 - (x % 4) * 4)) & 0xf;
+					if (!pen) continue;
+					// Use the heading's yellow for the option font's main ink pen.
+					const size_t color_offset = base == option_font && pen == 1
+						? palette + 2 * 2 : colors + size_t(pen) * 2;
+					const uint16_t color = uint16_t(rom[color_offset] | (uint16_t(rom[color_offset + 1]) << 8));
+					const size_t pixel = (size_t(y) * image.width + x) * 4;
+					for (int channel = 0; channel < 3; channel++) {
+						const uint8_t value = pal5bit((color >> (channel * 5)) & 31);
+						image.rgba[pixel + channel] = color & 0x8000 ? value : value >> 1;
+					}
+					image.rgba[pixel + 3] = 255;
+				}
+			return image;
+		};
+		for (int c = 0x20; c <= 0x5f; c++) {
+			auto &original = images.replay_options[c - 0x20];
+			original = small_glyph(c, 16, option_font, option_palette);
+			auto &image = images.options[c - 0x20] = original;
+			for (size_t i = 0; i < image.rgba.size(); i += 4)
+				if (!image.rgba[i] && !image.rgba[i + 1] && !image.rgba[i + 2])
+					image.rgba[i + 3] = 0;
+		}
+		for (int c = 0x20; c <= 0x7e; c++)
+			images.descriptions[c - 0x20] = small_glyph(c, 8, description_font, description_palette);
+		const auto caption = [&](std::string_view text) {
+			constexpr int advance = 18;
+			menu_image image{int(text.size()) * advance - 2, 24, {}};
+			image.rgba.resize(size_t(image.width) * image.height * 4);
+			for (size_t c = 0; c < text.size(); c++) {
+				const auto source = glyph(uint8_t(text[c]));
+				for (int y = 0; y < image.height; y++)
+					std::copy_n(source.rgba.data() + size_t(y) * 16 * 4, 16 * 4,
+						image.rgba.data() + (size_t(y) * image.width + c * advance) * 4);
+			}
+			return image;
+		};
+		images.paused = caption("PAUSED");
+		images.menu = caption("MENU");
+		return images;
+	}
 	menu_image replay_wheel_image() override
 	{
 		if (!ctx) {
@@ -219,9 +320,9 @@ public:
 	const local_multiplayer_info *local_multiplayer() const override
 	{
 		static const local_multiplayer_info info{
-			true, "Race type, course, language, car color, difficulty and service settings.",
+			true, "Race type, course, language, car color and difficulty.",
 			"Language, race type and course selection are shared; player settings are kept separately.",
-			"Car color, difficulty and the arcade service menu.", "waiting for attract mode or course selection",
+			"Car color and difficulty.", "waiting for attract mode or course selection",
 			"Change this player's steering and pedal axes.", true, 4
 		};
 		return &info;
@@ -477,6 +578,9 @@ public:
 			fprintf(stderr, "VR: standalone car-color support could not be initialized\n");
 			std::abort();
 		}
+		separate_rankings = rankings::arcade_tables(context.machine.program_rom());
+		if (!enable_ranking_minutes(context.machine))
+			fprintf(stderr, "VR: ranking times of 10 minutes or longer will be displayed incorrectly\n");
 		set_extended_draw_distance(context.machine, extended);
 		set_lod(context.machine, lod);
 		courses = course_pack_names(context.machine.program_rom());
@@ -494,37 +598,104 @@ public:
 		apply_raytrace(context.machine);
 	}
 
+	std::vector<std::string> additional_save_names() const override
+	{
+		if (!separate_rankings) return {};
+		return {"rankings-normal.sav", "rankings-grand-prix.sav"};
+	}
+
+	bool load_additional_save(const std::string &name, std::span<const uint8_t> bytes) override
+	{
+		const auto names = additional_save_names();
+		for (size_t i = 0; i < names.size(); ++i)
+			if (name == names[i]) return ranking_data.load(int(i), bytes);
+		return false;
+	}
+
+	std::vector<game_save> additional_saves() override
+	{
+		if (!ctx || ctx->replay || !separate_rankings) return {};
+		ranking_data.capture(ctx->machine.nvram());
+		std::vector<game_save> saves;
+		const auto names = additional_save_names();
+		for (int i = 0; i < 2; ++i)
+			if (auto bytes = ranking_data.saved(i); !bytes.empty())
+				saves.push_back({names[i], std::move(bytes)});
+		return saves;
+	}
+
+	std::vector<menu_item> menu_items_after_controls() override
+	{
+		return { { "Cheats", "Optional single-player cheats.", {}, {},
+			[this] {
+				menu_page page{"Cheats", "", {}};
+				page.items.push_back({ "Pass through rivals",
+					"On lets your car pass through rival cars in single-player Normal and Grand Prix races. "
+					"Unavailable in split-screen and linked multiplayer; the previous setting returns when playing alone. "
+					"Walls, scenery and track collision are unchanged. "
+					"Off by default; resets when the game restarts.",
+					[this] {
+						if (!single_player_cheats_available(ctx->machine)) return "Unavailable in multiplayer";
+						return ctx->machine.cheats() & PASS_THROUGH_RIVALS ? "On" : "Off";
+					},
+					[this](int) {
+						if (!single_player_cheats_available(ctx->machine)) return;
+						if (!ctx->machine.set_cheats(ctx->machine.cheats() ^ PASS_THROUGH_RIVALS)) {
+							fprintf(stderr, "VR: rival pass-through is unavailable\n");
+							std::abort();
+						}
+					} });
+				page.items.push_back({ "Extend time limit",
+					"Adds 30 seconds at the start of a race and at each checkpoint while enabled. "
+					"Already awarded time remains if switched off. Unavailable in split-screen and linked multiplayer. "
+					"Off by default; resets when the game restarts.",
+					[this] {
+						if (!single_player_cheats_available(ctx->machine)) return "Unavailable in multiplayer";
+						return ctx->machine.cheats() & EXTEND_TIME ? "On" : "Off";
+					},
+					[this](int) {
+						if (!single_player_cheats_available(ctx->machine)) return;
+						if (!ctx->machine.set_cheats(ctx->machine.cheats() ^ EXTEND_TIME)) {
+							fprintf(stderr, "VR: time extension is unavailable\n");
+							std::abort();
+						}
+					} });
+				page.items.push_back(ctx->back_item());
+				ctx->push_page(std::move(page));
+			} } };
+	}
+
 	std::vector<menu_item> display_quality_menu_items() override
 	{
-		return { { "Draw distance", "Full shows distant scenery and cars in player and Live Monitor views. Arcade keeps the original visibility limits. Full can substantially lower performance. Applies to the next display list.",
+		return { { "Draw distance", "Full shows distant scenery and cars in player and Live Monitor views; Arcade keeps the original range. Full costs more and applies to the next display list.",
 			[this] { return extended ? "Full" : "Arcade"; },
 			[this](int d) {
 				extended = (int(extended) + d + 2) % 2;
 				set_extended_draw_distance(ctx->machine, extended);
 				ctx->settings_changed();
 			} },
-			{ "LOD", "Off keeps the highest-detail models within the arcade's visibility range. On uses the arcade's simpler distant models. Full draw distance adds cars beyond that range using their distant models. Scenery keeps its full detail in either mode. Off can lower performance.",
+			{ "LOD", "On uses simpler distant cars; Off uses the most detailed. Full draw distance adds distant cars with simpler models. Scenery stays detailed. Off costs more.",
 			[this] { return lod ? "On" : "Off"; },
 			[this](int d) {
 				lod = (int(lod) + d + 2) % 2;
 				set_lod(ctx->machine, lod);
 				ctx->settings_changed();
 			} },
-			{ "Rival cars", "Arcade uses the arcade's simpler rival car models. Player maps each rival's paint onto the player car's more detailed models by matching nearby body surfaces. Colour boundaries may differ. Player can lower performance.",
+			{ "Rival cars", "Arcade uses simpler models. Player uses detailed player models with matched paint; colour boundaries may differ. Player costs more.",
 			[this] { return rival_player_model ? "Player" : "Arcade"; },
 			[this](int d) {
 				rival_player_model = (int(rival_player_model) + d + 2) % 2;
 				set_player_model_rivals(ctx->machine, rival_player_model);
 				ctx->settings_changed();
 			} },
-			{ "Ray-traced shadows", "Experimental hard shadows. Half traces fewer rays with less detail. Uses the GPU when supported; the CPU fallback can be very slow. Tunnel lighting also requires ray-traced reflections.",
+			{ "Ray-traced shadows", "Experimental hard shadows. Half traces fewer rays with less detail. Uses GPU when supported; CPU can be very slow. Tunnel lighting also needs reflections.",
 			[this] { return raytrace_quality(rt_shadows, shadows_half); },
 			[this](int d) {
 				change_raytrace_quality(rt_shadows, shadows_half, d);
 				apply_raytrace(ctx->machine);
 				ctx->settings_changed();
 			} },
-			{ "Ray-traced reflections", "Experimental water and car-paint reflections. Half traces fewer rays with less detail. Tunnel lighting also requires ray-traced shadows. Uses the GPU when supported; the CPU fallback can be very slow.",
+			{ "Ray-traced reflections", "Experimental water and car-paint reflections. Half traces fewer rays with less detail. Uses GPU when supported; CPU can be very slow. Tunnel lighting also needs shadows.",
 			[this] { return raytrace_quality(rt_reflections, reflections_half); },
 			[this](int d) {
 				change_raytrace_quality(rt_reflections, reflections_half, d);
@@ -566,6 +737,29 @@ public:
 		}
 		if (changed) ctx->settings_changed();
 		return changed;
+	}
+
+	void sync_local_game_data(std::span<game_host *const> games) override
+	{
+		if (games.size() < 2 || games.size() > 4) {
+			fprintf(stderr, "VR: invalid local ranking player count\n");
+			return;
+		}
+		std::array<rankings *, 4> ranks{};
+		std::array<std::vector<uint8_t> *, 4> memories{};
+		for (size_t i = 0; i < games.size(); ++i) {
+			auto *player = dynamic_cast<host *>(games[i]);
+			if (!player || !player->ctx) {
+				fprintf(stderr, "VR: invalid local ranking player\n");
+				return;
+			}
+			if (player->ctx->replay || !player->separate_rankings || !game::vr::in_attract_mode(player->ctx->machine)) return;
+			player->prepare_rankings();
+			player->ranking_data.capture(player->ctx->machine.nvram());
+			ranks[i] = &player->ranking_data;
+			memories[i] = &player->ctx->machine.nvram();
+		}
+		rankings::share(std::span(ranks).first(games.size()), std::span(memories).first(games.size()));
 	}
 
 private:
@@ -773,9 +967,6 @@ private:
 				}
 				language_choice = ((language_choice + d) % 2 + 2) % 2;
 			} });
-		if (cabinet) items.push_back({ "Service menu",
-				"The arcade's own test menu: machine settings, input and sound tests, coin settings and bookkeeping. Use 9 to move and F2 to select. Choose EXIT to return.",
-				{}, {}, [this] { ctx->service_menu(); } });
 		if (!machine_before) {
 			std::array<int, 4> values;
 			for (size_t i = 0; i < values.size(); i++)
@@ -786,7 +977,7 @@ private:
 		static const std::array<const char *, 4> names{ "Car color", "Race type", "Course select", "Difficulty" };
 		static const std::array<const char *, 4> help{
 			"Your car's color in a race, including standalone play. Demo cars keep their arcade colors. Changing it restarts the game when the menu closes.",
-			"The arcade's Normal or Grand Prix race mode for both players. Applies to linked races; solo races are unchanged. "
+			"The arcade's Normal race or 20-lap Grand Prix for all players, including solo play. "
 			"Changing it restarts the game when the menu closes.",
 			"Majority vote: you choose the course before each race (linked cabinets take the most votes). A course here is raced every time, "
 			"skipping the course choice for the gears only. Changing it restarts the game when the menu closes.",
@@ -800,9 +991,8 @@ private:
 			{ "Easy", "Normal", "Hard", "Hardest" }
 		} };
 		for (size_t i = 0; i < names.size(); i++)
-			if (((i == size_t(machine_setting::course_select) || i == size_t(machine_setting::race_type)) ? shared : cabinet) &&
-				(i != size_t(machine_setting::race_type) || ctx->link_player != 0))
-				items.insert(cabinet ? items.end() - 1 : items.end(), { names[i], help[i],
+			if ((i == size_t(machine_setting::course_select) || i == size_t(machine_setting::race_type)) ? shared : cabinet)
+				items.push_back({ names[i], help[i],
 				[this, i] {
 					const int value = machine_choices[i];
 					return std::string(value < 0 ? "-" : choices[i][value]);
@@ -831,6 +1021,7 @@ public:
 	}
 
 	bool has_play_style() const override { return true; }
+	bool has_reset_game_menu() const override { return false; }
 
 	const char *picture_shape_help() const override
 	{
@@ -873,6 +1064,11 @@ public:
 
 	void after_frame() override
 	{
+		if (ctx && !ctx->replay && ctx->machine.past_boot()) {
+			if (ctx->machine.nvram()[0xdf00] == 0xff) ranking_data.forget_shared();
+			prepare_rankings();
+			ranking_data.capture(ctx->machine.nvram());
+		}
 		finish_recorded_frame();
 		// 0x13 is a brief transition between the grid countdown and racing.
 		const uint8_t phase = ctx ? ctx->machine.work_ram()[0x1138] : 0;
@@ -893,7 +1089,7 @@ public:
 		if (phase != 0x12 || race_snapshot) return;
 		auto state = std::dynamic_pointer_cast<gameplay_state>(ctx->machine.game_state());
 		model1::simulation_state snapshot;
-		if (state && ctx->machine.save_simulation_state(snapshot)) {
+		if (state && ctx->machine.save_simulation_state(snapshot, true)) {
 			race_snapshot.emplace(std::move(snapshot));
 			race_gameplay = *state;
 		}
@@ -908,7 +1104,7 @@ public:
 		const uint8_t phase = ctx->machine.work_ram()[0x1138];
 		if (phase < 0x12 || phase > 0x14) return false;
 		auto state = std::dynamic_pointer_cast<gameplay_state>(ctx->machine.game_state());
-		if (!state || !ctx->machine.load_simulation_state(*race_snapshot)) return false;
+		if (!state || !ctx->machine.load_simulation_state(*race_snapshot, true)) return false;
 		clear_recording();
 		const bool current_extended = state->extended_draw_distance;
 		const bool current_lod = state->lod;
@@ -933,9 +1129,24 @@ public:
 		return game::vr::in_attract_mode(ctx->machine) || in_course_selection(ctx->machine);
 	}
 
+	void before_boot() override
+	{
+		apply_cabinet_role();
+		prepare_rankings();
+	}
+
+	bool before_restart() override
+	{
+		prepare_rankings();
+		return false;
+	}
+
 	bool booted() override
 	{
-		clear_recording();
+		prepare_rankings();
+		if (ctx && !ctx->replay && ctx->machine.past_boot())
+			ranking_data.capture(ctx->machine.nvram());
+		if (!recording_complete) clear_recording();
 		race_snapshot.reset();
 		race_gameplay.reset();
 		menu_wheel = {};
@@ -943,16 +1154,15 @@ public:
 		language_before.reset();
 		machine_before.reset();
 		const bool monitor_changed = set_monitor_type(ctx->machine, 0);
-		const bool link_changed = ctx->standalone_cabinet ? set_standalone(ctx->machine) :
-			ctx->link_player == 3 ? set_live_monitor(ctx->machine) :
-			ctx->link_player && set_link_player(ctx->machine, ctx->link_player);
+		const bool link_changed = apply_cabinet_role();
 		bool color_changed = false;
 		if (default_blue_pending && machine_setting_value(ctx->machine, machine_setting::car_color) >= 0) {
 			color_changed = set_machine_setting(ctx->machine, machine_setting::car_color, 1);
 			default_blue_pending = false;
 			if (color_changed) ctx->settings_changed();
 		}
-		const bool machine_changed = monitor_changed || link_changed || color_changed;
+		const bool machine_changed = monitor_changed || link_changed || color_changed ||
+			(!ctx->replay && ctx->machine.past_boot() && ranking_data.pending());
 		const int now = coin_setting(ctx->machine);
 		if (now < 0) return machine_changed;
 		if (ctx->pc_mode) {
@@ -1016,7 +1226,7 @@ private:
 		return [snapshot, gameplay](model1 &machine) {
 			auto target = std::dynamic_pointer_cast<gameplay_state>(machine.game_state());
 			if (snapshot->link && !machine.link())
-				machine.enable_link({}, snapshot->link_external_clock);
+				machine.enable_link({}, snapshot->link_external_clock, snapshot->link_single_racer);
 			if (!target || !machine.load_simulation_state(*snapshot, true)) return false;
 			*target = *gameplay;
 			return true;
@@ -1143,6 +1353,25 @@ private:
 	menu_steering menu_wheel;
 	int pack_total = 0;   // the menu entries of the pack's set, with its hidden entries (0: the arcade set)
 	std::optional<uint64_t> steering_frame;
+	bool apply_cabinet_role()
+	{
+		auto &machine = ctx->machine;
+		if (ctx->link_player == 0) {
+			const int race = machine_setting_value(machine, machine_setting::race_type);
+			if (race < 0) return false;
+			if (race == 1) {
+				if (!machine.link()) machine.enable_link({}, false, true);
+				return set_link_player(machine, 1);
+			}
+			if (machine.link_single_racer()) machine.disable_link();
+			return set_standalone(machine);
+		}
+		if (machine.link_single_racer()) machine.disable_link();
+		return ctx->standalone_cabinet ? set_standalone(machine) :
+			ctx->link_player == 3 ? set_live_monitor(machine) :
+			set_link_player(machine, ctx->link_player);
+	}
+
 	bool apply_settings()
 	{
 		bool changed = apply_language();
@@ -1156,7 +1385,15 @@ private:
 			}
 			machine_before.reset();
 		}
+		if (changed) apply_cabinet_role();
 		return changed;
+	}
+
+	void prepare_rankings()
+	{
+		if (!ctx || ctx->replay || !separate_rankings) return;
+		const int race = machine_setting_value(ctx->machine, machine_setting::race_type);
+		if (race >= 0) ranking_data.prepare(ctx->machine.nvram(), race);
 	}
 
 	bool apply_language()
@@ -1181,6 +1418,10 @@ private:
 	}
 
 	host_context *ctx = nullptr;
+	rankings ranking_data;
+	// vr-complete: the two tables (Normal and Grand Prix) only with the arcade's courses. A course set keeps one table for
+	// each course, as before. Without this, its rankings stayed "pending" and a second player could not join.
+	bool separate_rankings = false;
 	bool extended = true;
 	bool lod = false;
 	// The course, direction and weather chosen in the menu (docs/ROADMAP.md, M3). The course is kept

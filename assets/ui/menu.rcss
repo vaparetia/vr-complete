@@ -1,5 +1,5 @@
-/* The in-game menu. Sizes are in dp: the host sets 1dp = 1/720 of the window's height.
-   The rows shrink and scroll to leave room for the help and footer.
+/* The in-game menu. Sizes are in dp: the host sets 1dp = 1/720 of the picture's height.
+   The rows wrap and scroll to leave room for the help and footer.
    Gradients are the vertex-colour kind (horizontal-gradient): the SDL renderer has no shaders. */
 
 body {
@@ -9,6 +9,7 @@ body {
 	font-weight: 600;
 	font-size: 32dp;
 	color: #dfe7fb;
+	text-align: left;
 }
 
 div { display: block; }
@@ -16,7 +17,7 @@ div { display: block; }
 #shade {
 	position: absolute;
 	left: 0; top: 0; right: 0; bottom: 0;
-	decorator: horizontal-gradient(#040818f2 #04081850);
+	decorator: horizontal-gradient(#040818f2 #04081800);
 }
 
 #panel {
@@ -43,6 +44,9 @@ div { display: block; }
 	border-bottom: 3dp #ffd23f;
 }
 
+.rom-titles #title { border-bottom-color: #ffef42; }
+#title .rom-title { height: var(--rom-title-height, 48dp); margin-top: 5dp; }
+
 #crumb {
 	height: 32dp;
 	line-height: 32dp;
@@ -62,56 +66,74 @@ div { display: block; }
 	overflow-y: auto;
 }
 
-scrollbarvertical { width: 16dp; background-color: #192442; }
+scrollbarvertical { width: 16dp; background-color: #192442cc; }
 scrollbarvertical slidertrack { width: 100%; }
-scrollbarvertical sliderbar { width: 100%; min-height: 28dp; background-color: #6b81b8; }
+scrollbarvertical sliderbar { width: 100%; min-height: 28dp; background-color: #6b81b8cc; }
+.rom-options scrollbarvertical sliderbar { background-color: #ffef42cc; }
 
 .row {
 	display: flex;
 	box-sizing: border-box;
 	width: 100%;
-	height: 40dp;
-	line-height: 40dp;
-	padding: 0 16dp;
+	max-width: 100%;
+	min-height: 40dp;
+	height: auto;
+	line-height: 34dp;
+	padding: 3dp 16dp;
 	margin-bottom: 2dp;
 	color: #c3cff0;
-	white-space: nowrap;
-	transition: padding-left 0.12s cubic-out;
+	white-space: normal;
 }
 
 .row .label {
 	flex: 1 1 auto;
+	text-align: left;
+}
+
+.row.with-value .label {
 	margin-right: 18dp;
 }
 
 .row .label, .row .value {
 	min-width: 0;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	overflow: visible;
+	white-space: normal;
+	word-break: break-word;
 }
 
 .row .value {
-	flex: 0 1 auto;
+	flex: 0 0 45%;
+	max-width: 45%;
 	color: #ffd23f;
 	text-align: right;
 }
 
 .row.selected {
-	decorator: horizontal-gradient(#ffd23f #ff8f1f);
+	decorator: horizontal-gradient(#ffd23fcc #ff8f1fcc);
 	color: #0b1430;
-	padding-left: 28dp;
 }
 
 .row.selected .value { color: #0b1430; }
 
+.rom-options .row.selected { decorator: none; background-color: #ffef42cc; }
+.rom-options .row.selected .rom-option-glyph { image-color: #404040; }
+.rom-option-word { display: inline-block; max-width: 100%; vertical-align: middle; }
+.rom-options .row .rom-option-word { position: relative; top: -5dp; }
+.rom-option-glyph { display: inline-block; width: var(--rom-option-width, 12dp); height: var(--rom-option-height, 24dp); margin-right: var(--rom-option-gap, 2dp); vertical-align: middle; }
+.rom-description-glyph { display: inline-block; width: var(--rom-description-width, 12dp); height: var(--rom-description-height, 12dp); margin-right: var(--rom-description-gap, 1dp); vertical-align: middle; }
+.rom-hint-glyph { display: inline-block; width: var(--rom-hint-width, 9dp); height: var(--rom-hint-height, 9dp); vertical-align: middle; }
+/* The ROM's comma artwork sits at the top of its cell. */
+.rom-option-glyph.comma { position: relative; top: 18dp; }
+
 .row.separated { margin-top: 20dp; }
 
-.row .arrow { color: #8fa3d6; }
+.row .arrow { color: #8fa3d6; white-space: nowrap; }
 .row.selected .arrow { color: #0b1430; }
 
 .row.info {
-	height: 34dp;
-	line-height: 34dp;
+	min-height: 34dp;
+	height: auto;
+	line-height: 30dp;
 	font-size: 25dp;
 	font-weight: 500;
 	margin-bottom: 0;
@@ -120,24 +142,24 @@ scrollbarvertical sliderbar { width: 100%; min-height: 28dp; background-color: #
 .row.info .value { color: #dfe7fb; }
 
 /* a row belonging to the one above it (a player's seed, their secret character) */
-.row.sub { padding-left: 40dp; font-size: 29dp; }
+.row.sub { font-size: 29dp; }
 .row.sub .label { color: #9fb0dc; }
-.row.sub.selected { padding-left: 52dp; }
 .row.sub.selected .label { color: #0b1430; }
 
 /* a mistake under its row (a character seed no fighter has) */
 .row.error {
-	height: 30dp;
-	line-height: 30dp;
-	padding-left: 52dp;
+	min-height: 30dp;
+	height: auto;
+	line-height: 28dp;
 	font-size: 24dp;
 	color: #ff6b5a;
 }
 
 /* a section's title: small capitals over a rule, a gap above it (not the first) */
 .row.heading {
-	height: 30dp;
-	line-height: 30dp;
+	min-height: 30dp;
+	height: auto;
+	line-height: 28dp;
 	margin-top: 10dp;
 	margin-bottom: 4dp;
 	font-size: 22dp;
@@ -158,20 +180,13 @@ scrollbarvertical sliderbar { width: 100%; min-height: 28dp; background-color: #
 	font-weight: 500;
 	color: #8fa3d6;
 }
+#note.rom-description { line-height: 22dp; }
 
-#hint {
-	margin-top: 6dp;
-	line-height: 26dp;
-	font-size: 22dp;
-	font-weight: 500;
-	color: #8fa3d6;
-}
-
-#hint .binding { display: inline-block; margin-right: 12dp; white-space: nowrap; }
+#panel > #footer-spacer { flex: 1 1 0; }
 
 .key { color: #dfe7fb; }
 
-/* the version and date, small, under the hint */
+/* the version and date at the bottom */
 #ver {
 	margin-top: 2dp;
 	line-height: 24dp;
@@ -179,14 +194,18 @@ scrollbarvertical sliderbar { width: 100%; min-height: 28dp; background-color: #
 	font-weight: 500;
 	color: #8fa3d6;
 }
+#ver .rom-hint-glyph { image-color: #8fa3d6; }
+.rom-version-separator { display: inline-block; width: 9dp; font-size: 12dp; text-align: center; vertical-align: middle; }
 
 @media (max-aspect-ratio: 4/5) {
 	.row.with-value {
 		flex-direction: column;
-		height: 70dp;
+		align-items: flex-start;
+		min-height: 70dp;
+		height: auto;
 		line-height: 34dp;
 	}
 
-	.row.with-value .label { flex: 0 0 auto; margin-right: 0; }
-	.row.with-value .value { flex: 0 0 auto; text-align: left; }
+	.row.with-value .label { flex: 0 1 auto; width: 100%; margin-right: 0; }
+	.row.with-value .value { flex: 0 1 auto; width: 100%; max-width: 100%; text-align: left; }
 }

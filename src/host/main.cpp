@@ -9,6 +9,7 @@
 #include "png.h"
 #include "menu.h"
 #include "crt_colours.h"
+#include "screen_composite.h"
 #include "backgrounds.h"
 #include "scene_sync.h"
 #include "gpu_compose.h"
@@ -26,6 +27,7 @@
 #include "lan_name.h"
 #include "cabinet_display.h"
 #include "window_fullscreen.h"
+#include "window_size.h"
 #include "../machine/parallel.h"
 #include "../rt/rec_rt.h"
 #ifdef M1_NATIVE
@@ -123,10 +125,33 @@ static void pin_render_thread()
 #endif
 
 // Picture shapes F6 / View+RB cycle through; zero follows the window.
-static constexpr float ASPECTS[] = { 0.0f, 4.0f / 3, 16.0f / 10, 16.0f / 9, 64.0f / 27, 32.0f / 9 };
-static constexpr const char *ASPECT_NAMES[] = { "auto", "4:3", "16:10", "16:9", "21:9", "32:9" };
+static constexpr float ASPECTS[] = { 0.0f, 4.0f / 3, 16.0f / 10, 16.0f / 9, 64.0f / 27, 32.0f / 9, 48.0f / 9 };
+static constexpr const char *ASPECT_NAMES[] = { "auto", "4:3", "16:10", "16:9", "21:9", "32:9", "48:9" };
 static constexpr int N_ASPECTS = sizeof(ASPECTS) / sizeof(ASPECTS[0]);
 static_assert(sizeof(ASPECT_NAMES) / sizeof(ASPECT_NAMES[0]) == N_ASPECTS);
+
+static SDL_Point initial_window_size(int scale, float aspect, float default_aspect, bool high_density)
+{
+	const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+	SDL_Rect usable{};
+	if (!SDL_GetDisplayUsableBounds(display, &usable)) {
+		fprintf(stderr, "display: couldn't get usable bounds for startup sizing: %s\n", SDL_GetError());
+		usable = {};
+	} else if (usable.w <= 0 || usable.h <= 0) {
+		fprintf(stderr, "display: invalid usable bounds for startup sizing: %dx%d\n", usable.w, usable.h);
+		usable = {};
+	}
+	float density = 1.0f;
+	if (high_density) {
+		const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(display);
+		if (!mode)
+			fprintf(stderr, "display: couldn't get pixel density for startup sizing: %s\n", SDL_GetError());
+		else if (!std::isfinite(mode->pixel_density) || mode->pixel_density <= 0)
+			fprintf(stderr, "display: invalid pixel density for startup sizing: %g\n", double(mode->pixel_density));
+		else density = mode->pixel_density;
+	}
+	return startup_window_size(scale, aspect > 0 ? aspect : default_aspect, {usable.w, usable.h}, density);
+}
 
 static void log_display_state(const char *stage, SDL_Window *window, SDL_Renderer *renderer)
 {
@@ -259,7 +284,7 @@ static menu_page make_display_menu(display_menu_actions actions)
 		[shared] { return shared->frame_rate(); },
 		[shared](int d) { shared->change_frame_rate(d); }});
 	if (shared->has_show_fps)
-		picture.items.push_back({"Show FPS", "Shows the frame rate in the top right corner.",
+		picture.items.push_back({"Show FPS", "Shows the frame rate beside the game's HUD.",
 			[shared] { return shared->show_fps(); },
 			[shared](int d) { shared->change_show_fps(d); }});
 	picture.items.push_back({"Fullscreen", "Play fullscreen or in a window. (F11, F or Alt+Enter)",
@@ -274,26 +299,26 @@ static menu_page make_display_menu(display_menu_actions actions)
 
 	menu_page quality{"Quality", "", {}};
 	quality.items.push_back({"Render scale",
-		"How sharp the 3D is. 1x is the original arcade resolution; higher is sharper but needs a faster computer. (F5)",
+		"1x is arcade resolution. Higher makes 3D sharper but costs more. (F5)",
 		[shared] { return shared->render_scale(); },
 		[shared](int d) { shared->change_render_scale(d); }});
 	quality.items.push_back({"Antialiasing",
-		"Smooths jagged edges on the 3D. Low smooths the edges for little cost; 2x and 3x draw the 3D larger and look cleanest, but take a lot more power (lower the render scale if the game slows down).",
+		"Smooths 3D edges. Low costs little; 2x and 3x are cleaner but need more power. Lower render scale if needed.",
 		[shared] { return shared->antialiasing(); },
 		[shared](int d) { shared->change_antialiasing(d); }});
 	quality.items.push_back({"3D renderer",
-		"Which draws the 3D: the CPU, or the graphics card (GPU). Auto uses the GPU whenever it works here (the CPU if it can't).",
+		"Draw 3D with the CPU or GPU. Auto uses the GPU when supported, otherwise the CPU.",
 		[shared] { return shared->renderer(); },
 		[shared](int d) { shared->change_renderer(d); }});
 	if (shared->has_graphics_driver)
 		quality.items.push_back({"Graphics driver",
-			"Choose which graphics driver the GPU uses. Takes effect the next time the game starts.",
+			"Choose the GPU driver. Takes effect on the next launch.",
 			[shared] { return shared->graphics_driver(); },
 			[shared](int d) { shared->change_graphics_driver(d); }});
 	for (auto &item : shared->quality_items) quality.items.push_back(std::move(item));
 	if (shared->has_background_filter)
 		quality.items.push_back({"Background filter",
-			"Smooth softens the stage backgrounds so they don't look blocky when enlarged. Off keeps their original pixels. Only matters above 1x.",
+			"Smooth softens enlarged backgrounds; Off keeps their pixels. Only affects scales above 1x.",
 			[shared] { return shared->background_filter(); },
 			[shared](int d) { shared->change_background_filter(d); }});
 	quality.items.push_back(shared->back_item());
@@ -574,7 +599,11 @@ hotkey read_inputs(model1 &m, SDL_Gamepad *pads[2], pad_state ps[2], const playe
 			if (btn(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || (prof.pad_stick_vertical && ly > dead)) press(C_DOWN);
 			if (btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || lx < -dead) press(C_LEFT);
 			if (btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || lx > dead) press(C_RIGHT);
-			prof.right_stick_input(in, p, SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY));
+			bool right_stick_y_bound = false;
+			for (const game::host_axis axis : ctl[p].analog_axis)
+				right_stick_y_bound |= axis == game::host_axis::right_y;
+			if (!right_stick_y_bound)
+				prof.right_stick_input(in, p, SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY));
 			if (back) {
 				// View held: hotkeys on Start, LB, RB and R3, not moves
 				const bool pstart = btn(SDL_GAMEPAD_BUTTON_START);
@@ -664,7 +693,11 @@ hotkey read_inputs(model1 &m, SDL_Gamepad *pads[2], pad_state ps[2], const playe
 			uint8_t value = m.free_cam() || axis == game::host_axis::none || !pad
 				? neutral
 				: player_controls::analog_value(player_controls::axis_value(pad, axis),
-												profile.analog_kinds[channel], neutral);
+												profile.analog_kinds[channel], neutral,
+												axis == game::host_axis::left_x ||
+												axis == game::host_axis::left_y ||
+												axis == game::host_axis::right_x ||
+												axis == game::host_axis::right_y);
 			if (!m.free_cam()) {
 				for (const auto &k : prof.analog_keys) {
 					if (k.channel != int(channel)) continue;
@@ -733,6 +766,35 @@ bool save_blob(const std::string &path, const uint8_t *src, size_t n)
 	const bool ok = fwrite(src, 1, n, f) == n && flush_to_disk(f);
 	if (fclose(f) != 0 || !ok) { std::error_code ec; std::filesystem::remove(tmp, ec); return false; }
 	return replace_file(path, tmp);
+}
+
+bool load_additional_saves(game_host &game, const std::string &dir, const std::string &fallback = {})
+{
+	for (const auto &name : game.additional_save_names()) {
+		std::string path = dir + "/" + name;
+		std::error_code ec;
+		bool exists = std::filesystem::exists(path, ec);
+		if (!ec && !exists && !fallback.empty()) {
+			path = fallback + "/" + name;
+			exists = std::filesystem::exists(path, ec);
+		}
+		if (ec) {
+			fprintf(stderr, "cannot inspect save %s: %s\n", path.c_str(), ec.message().c_str());
+			return false;
+		}
+		if (!exists) continue;
+		std::ifstream input(path, std::ios::binary);
+		if (!input) {
+			fprintf(stderr, "cannot read save %s\n", path.c_str());
+			return false;
+		}
+		std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+		if (input.bad() || !game.load_additional_save(name, bytes)) {
+			fprintf(stderr, "invalid or unreadable save %s\n", path.c_str());
+			return false;
+		}
+	}
+	return true;
 }
 
 // Written in place and flushed so a driver crash cannot lose the marker at a pending rename.
@@ -916,7 +978,7 @@ inline constexpr const char *UNIFIED = "unified";
 // 3 (2026-11-30): a set of 15 entries, with the two courses of the 32X ROM when the build has that ROM.
 // 4 (2026-11-30): the course vote of a linked race counts the entries of the set (docs/ROADMAP.md, M10).
 // 5 (2026-11-30): the two courses of the 32X ROM from the road data of the game (docs/ROADMAP.md, M13 step 6).
-inline constexpr int UNIFIED_VERSION = 31;  // (6: the start jingle by the level of the entry, report 13.1. 7: Bay Bridge's pit stop, report 12.
+inline constexpr int UNIFIED_VERSION = 36;  // (6: the start jingle by the level of the entry, report 13.1. 7: Bay Bridge's pit stop, report 12.
                                             // 8: the lanes of the 32X courses join the ground as verges, report D6. 9: the sign
                                             // of Bay Bridge's pit, report 26. 10: the line and the brackets of that pit. 11: the
                                             // faces of the cars draw from one side and sort at their nearest corner, report 4.
@@ -943,7 +1005,18 @@ inline constexpr int UNIFIED_VERSION = 31;  // (6: the start jingle by the level
                                             // of the 32X ROM on Highland and Sand Park, docs/STUDY-32X-SKY.md.
                                             // 30: the rain under a pits roof stays inside the exit opening, 1fd9233.
                                             // 31: the moving props, docs/STUDY-PROPS.md sections 8 to 11: the birds, the
-                                            // waterfalls, the horse of Highland, the banners and the start flags)
+                                            // waterfalls, the horse of Highland, the banners and the start flags.
+                                            // 32: no face on a colour that the game does not load (black faces on the
+                                            // PS2 courses and in the water of Highland), and the 32X faces drawn from
+                                            // one side, GitHub issue 8). 33: the C.P. gantries of the arcade on
+                                            // Highland and Sand Park, and the shortcut of Sand Park as a fork
+                                            // (GitHub issue 8, report 3). 34: the C.P.
+                                            // gantries of the 32X courses square to the road and as wide as it,
+                                            // and the fork quads along their forks (GitHub issue 8, report 4).
+                                            // 35: the Sand Park pit lane as a fork, and the START gantries of the
+                                            // 32X courses at the middle of the road (GitHub issue 8, report 5)
+                                            // 36: the faces of the 32X courses unlit and not thinned, and their
+                                            // road lines cut on their road faces (GitHub issue 8, report 5)
 // The custom pack's version file: 2 with " cars" when the build had the discs (batch 8: the cars of the unified pack).
 // 3: Bay Bridge's pit stop, and the pit lane of a track (report 12). 4: the sign of Bay Bridge's pit (report 26). 5: the
 // line and the brackets of that pit. 6: the fork of a track, and the lap credits of its road (report 24). 7: the faces of
@@ -956,7 +1029,10 @@ inline constexpr int UNIFIED_VERSION = 31;  // (6: the start jingle by the level
 // time trial (morecars.py, step 5). 17: the open plates of the GO KART draw from both sides (GitHub issue 4).
 // 18: each car's shadow outline after its wheel table (GitHub issue 4, item 1). 19: no pass sound in a time trial (morecars.py,
 // step 6, his report of 2026-12-08). 20: the rain under a pits roof stays inside the exit opening (1fd9233).
-inline constexpr int CUSTOM_VERSION = 20;
+// 21: no face on a colour that the game does not load or changes in a race (GitHub issue 8).
+// 22: the quads at the ends of a fork point along the fork (GitHub issue 8, report 4).
+// 23: no wall of the road across the mouth of a fork, and the outer walls of a fork band kept (GitHub issue 8, report 5).
+inline constexpr int CUSTOM_VERSION = 23;
 inline constexpr const char *VERSION_FILE = "pack-version.txt";
 // the packs there are, in the order the game tries them
 // The custom pack (docs/ROADMAP.md, M11): the arcade courses and the player's own tracks, built from the folders in
@@ -972,9 +1048,15 @@ inline constexpr const char *CUSTOM = "custom";
 // issue 4, item 1). 9: no pass sound in a time trial (morecars.py, step 6), and on Highland the left walls at the tarmac's edge
 // and road on both branches of its two splits (his report of 2026-12-08). 10: the sky of the 32X ROM on Highland and Sand
 // Park (docs/STUDY-32X-SKY.md). 11: the rain under a pits roof stays inside the exit opening (1fd9233). 12: the horse of
-// Highland turns (docs/STUDY-PROPS.md, section 9).
+// Highland turns (docs/STUDY-PROPS.md, section 9). 13: Highland before Sand Park, as in the 32X game (a new battery RAM
+// tag clears the best times of the old order), no face on a colour that the game does not load, and the 32X faces drawn
+// from one side (GitHub issue 8). 14: the C.P. gantries of the arcade on Highland and Sand Park, and the shortcut of Sand
+// Park as a fork (GitHub issue 8, report 3). 15: the C.P. gantries square to the road and as wide as it, and the
+// quads at the ends of a fork along the fork (GitHub issue 8, report 4). 16: the Sand Park pit lane as a fork, and
+// the START gantries at the middle of the road, square to it (GitHub issue 8, report 5). 17: the faces unlit and not
+// thinned, and the road lines cut on their road faces (GitHub issue 8, report 5, the drawing faults).
 inline constexpr const char *ARCADE32X = "arcade32x";
-inline constexpr int ARCADE32X_VERSION = 12;
+inline constexpr int ARCADE32X_VERSION = 17;
 // The Saturn pack (his word of 2026-12-04: "Give the program's Saturn pack the extra ROM room; i've no intention of it being
 // a valid MAME rom"): the program builds it with the ROM room past the board's sizes (`--pack saturn-room`), so it has 40
 // cars, the time trial, the course vote and the cars of the Saturn disc. MAME does not run it. Its version file: 1, the
@@ -984,8 +1066,14 @@ inline constexpr int ARCADE32X_VERSION = 12;
 // wheel table (GitHub issue 4, item 1). 4: no road holes and no grass over the tarmac (GitHub issue 4, item 7). 5: no pass sound
 // in a time trial (morecars.py, step 6, his report of 2026-12-08). 6: the rain under a pits roof stays inside the exit
 // opening (1fd9233). 7: the birds, the waterfalls and the banners move (docs/STUDY-PROPS.md, sections 8 and 11).
+// 8: no face on a colour that the game does not load or changes in a race (GitHub issue 8: 16 colours of the Saturn courses).
 inline constexpr const char *SATURN = "saturn";
-inline constexpr int SATURN_VERSION = 7;
+// The PS2 pack's version file: 1, the first (GitHub issue 8: no face on a colour that the game does not load or changes in a
+// race, up to 54 black faces on one course). A PS2 pack with no version file is from 0.8.1 or older: the program builds it
+// again by itself, from the disc that it has a record of (ps2_wanted).
+inline constexpr const char *PS2 = "ps2";
+inline constexpr int PS2_VERSION = 1;
+inline constexpr int SATURN_VERSION = 8;
 inline constexpr const char *NAMES[] = { UNIFIED, "saturn", "ps2", ARCADE32X, CUSTOM };
 
 std::vector<std::string> built(const std::string &data)
@@ -1206,6 +1294,18 @@ bool saturn_wanted(const std::string &data, const std::string &roms)
 	return with != "32x" && !deluxe_rom(roms).empty();
 }
 
+// The PS2 pack is built again with no question when it is from an older version (no version file: 0.8.1 or older), and the
+// program has the record of its disc.
+bool ps2_wanted(const std::string &data)
+{
+	std::error_code ec;
+	const std::filesystem::path pack = std::filesystem::path(data) / "packs" / PS2;
+	if (!std::filesystem::is_regular_file(pack / "vr.zip", ec) || disc_of(data, PS2).empty()) return false;
+	std::ifstream in(pack / VERSION_FILE);
+	int version = 0;
+	return !(in >> version) || version < PS2_VERSION;
+}
+
 // The arcade and 32X pack is built when the ROM folder has the 32X ROM and the pack is not there or is from an older version.
 bool arcade32x_wanted(const std::string &data, const std::string &roms)
 {
@@ -1267,14 +1367,34 @@ struct job
 	uint64_t started = 0;                    // SDL_GetTicks
 	bool deluxe = false;                     // the unified pack and the Saturn pack: the build has the 32X ROM
 	bool cars = false;                       // the custom pack: the build has the discs, so the cars (batch 8)
+	void *group = nullptr;                   // Windows: the job object that holds the builder and its child processes
 	bool running() const { return process != nullptr; }
 	int minutes() const { return int((SDL_GetTicks() - started) / 60000); }
 };
 
-// Why the builder refused or failed, for the player: its own words (the first "problem:" line of
-// its report, else its last line).
-std::string failure_reason(const std::filesystem::path &log)
+// The builder's own first line ("progress: the builder started", extended/vrtools/__main__.py) is in its report: its
+// Python ran. A packed builder can stop before that, and its report then has only the lines of its unpacker or of an
+// emulator (GitHub issue 6: box64 wrote "Could not find memory region..." and the unpacker a warning about its
+// temporary folder, and the game showed that warning as the reason). (find, not a match at the start: an emulator's
+// lines can end with no new line, so the builder's first line can follow them on the same line.)
+bool builder_ran(const std::filesystem::path &log)
 {
+	std::ifstream in(log);
+	std::string line;
+	while (std::getline(in, line))
+		if (line.find("progress: ") != std::string::npos || line.rfind("problem:", 0) == 0 || line.rfind("build failed:", 0) == 0) return true;
+	return false;
+}
+inline constexpr const char *STOPPED_AT_START = "The course builder stopped at its start and wrote no report.";
+
+// Why the builder refused or failed, for the player: its own words (the first "problem:" line of
+// its report, else its last line). An empty report: the builder stopped before its first line. Only the
+// source tree's builder needs the system's Python, so only a development build names it (packed: the
+// packed builder ran, with its own Python; GitHub issue 6, where an emulator stopped it). A packed builder whose
+// Python did not run (builder_ran) stopped at its start too, whatever other lines its report has.
+std::string failure_reason(const std::filesystem::path &log, bool packed)
+{
+	if (packed && !builder_ran(log)) return STOPPED_AT_START;
 	std::ifstream in(log);
 	std::string line, problem, last;
 	while (std::getline(in, line)) {
@@ -1284,7 +1404,8 @@ std::string failure_reason(const std::filesystem::path &log)
 		if (problem.empty() && (line.rfind("problem:", 0) == 0 || line.rfind("build failed:", 0) == 0)) problem = line;
 	}
 	std::string why = problem.empty() ? last : problem;
-	if (why.empty()) return "The course builder did not start. It needs Python 3.12 or later with numpy.";
+	if (why.empty())
+		return packed ? STOPPED_AT_START : "The course builder did not start. It needs Python 3.12 or later with numpy.";
 	// its reason without the file's long path in front of it: the row has one line
 	if (const size_t cut = why.rfind(": "); cut != std::string::npos && cut + 2 < why.size()) why = why.substr(cut + 2);
 	if (why.size() > 70) why = why.substr(0, 67) + "...";
@@ -1293,8 +1414,9 @@ std::string failure_reason(const std::filesystem::path &log)
 
 // Why the build of the custom pack failed: the builder's own sentence, which names the file of the track and says what
 // to change. The folder path in front of a file name is left out, so the sentence fits the row.
-std::string custom_failure_reason(const std::filesystem::path &log)
+std::string custom_failure_reason(const std::filesystem::path &log, bool packed)
 {
+	if (packed && !builder_ran(log)) return STOPPED_AT_START;
 	std::ifstream in(log);
 	std::string line, why;
 	while (std::getline(in, line)) {
@@ -1310,9 +1432,10 @@ std::string custom_failure_reason(const std::filesystem::path &log)
 	return why;
 }
 
-// The packed builder (docs/ROADMAP.md, M4): one program beside this one, with its own Python
+// The packed builder (docs/ROADMAP.md, M4): a program beside this one, with its own Python
 // inside, so the player installs nothing. Empty: none there (a development build runs the source
-// tree's builder with the system's Python).
+// tree's builder with the system's Python). Since GitHub issue 6 it is the folder vrtools (one process, nothing to
+// unpack). The folder comes first: a new release unpacked over 0.8.1 or older still has the one-file builder beside.
 std::string packed_builder()
 {
 	if (const char *e = getenv("VR_BUILDER_EXE"); e && *e) return e;
@@ -1324,7 +1447,7 @@ std::string packed_builder()
 #else
 	const char *name = "vrtools-builder";
 #endif
-	for (const std::filesystem::path &p : { here / name, here / "vrtools" / name })
+	for (const std::filesystem::path &p : { here / "vrtools" / name, here / name })
 		if (std::filesystem::is_regular_file(p, ec)) return p.string();
 	return {};
 }
@@ -1339,6 +1462,27 @@ std::string last_progress(const std::filesystem::path &log)
 	while (!last.empty() && (last.back() == '\r' || last.back() == ' ')) last.pop_back();
 	if (last.size() > 70) last = last.substr(0, 67) + "...";
 	return last;
+}
+
+// The folder the one-file packed builder (0.8.1 and older) unpacked its Python into (see start).
+std::filesystem::path unpack_folder(const job &j) { return j.pack.parent_path() / "tmp"; }
+
+// Removes what the packed builders of stopped builds unpacked.
+void remove_unpacked(const std::filesystem::path &tmp)
+{
+	std::error_code ec;
+	std::vector<std::filesystem::path> left;
+	for (const std::filesystem::directory_entry &e : std::filesystem::directory_iterator(tmp, ec))
+		if (e.path().filename().string().rfind("_MEI", 0) == 0) left.push_back(e.path());
+	for (const std::filesystem::path &p : left) std::filesystem::remove_all(p, ec);
+}
+
+void release_group(job &j)
+{
+#ifdef _WIN32
+	if (j.group) CloseHandle(HANDLE(j.group));
+#endif
+	j.group = nullptr;
 }
 
 // Starts the builder for the pack `name` from the set in `roms` and the disc image `disc`. It
@@ -1383,6 +1527,20 @@ bool start(const std::string &data, const std::string &roms, const std::string &
 	}
 	// a course converted by a build that was stopped is kept for the next one
 	SDL_setenv_unsafe("VR_BUILD_CACHE", (fs::path(data) / "packs" / "cache").string().c_str(), 1);
+	// The temporary folder of the builder is in the data folder, not on the system drive (GitHub issue 6: with
+	// portable.txt, nothing goes there). The one-file builder of 0.8.1 and older unpacked its Python (about 40 MB) there,
+	// and a killed build left that folder behind: each build removes what such builds left. (Only one build runs at a time.)
+	if (!packed.empty()) {
+		const fs::path tmp = unpack_folder(j);
+		remove_unpacked(tmp);
+		fs::create_directories(tmp, ec);
+		if (!ec) {
+			SDL_setenv_unsafe("TMP", tmp.string().c_str(), 1);    // (Windows: the folder the builder unpacks into)
+			SDL_setenv_unsafe("TEMP", tmp.string().c_str(), 1);
+			SDL_setenv_unsafe("TMPDIR", tmp.string().c_str(), 1); // (Linux and macOS)
+		}
+		ec.clear();
+	}
 	std::vector<std::string> words = packed.empty() ? std::vector<std::string>{ python, "-m", "vrtools", "build" } :
 		std::vector<std::string>{ packed, "build" };
 	if (unified) {
@@ -1456,6 +1614,19 @@ bool start(const std::string &data, const std::string &roms, const std::string &
 			if (!SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS)) fprintf(stderr, "course pack %s: priority not lowered\n", name.c_str());
 			CloseHandle(h);
 		}
+		// The builder starts worker processes, and the one-file builder of 0.8.1 and older was two processes: the outer one
+		// unpacked Python, and the inner one built. A kill of the outer process left the inner one building (GitHub issue 6,
+		// seen under Wine). So all of them go in one job object: stop() ends it, and Windows ends it when the program ends,
+		// also after a crash. (The builder goes in at once, before it starts other processes.)
+		if (HANDLE h = pid ? OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, DWORD(pid)) : nullptr) {
+			if (HANDLE g = CreateJobObjectW(nullptr, nullptr)) {
+				JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+				limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+				if (SetInformationJobObject(g, JobObjectExtendedLimitInformation, &limits, sizeof limits) && AssignProcessToJobObject(g, h)) j.group = g;
+				else { CloseHandle(g); fprintf(stderr, "course pack %s: no job object for the builder\n", name.c_str()); }
+			}
+			CloseHandle(h);
+		}
 #else
 		if (pid && setpriority(PRIO_PROCESS, id_t(pid), 15) != 0) fprintf(stderr, "course pack %s: priority not lowered\n", name.c_str());
 #endif
@@ -1481,12 +1652,22 @@ int poll(job &j, bool wait, std::string &error)
 	if (!SDL_WaitProcess(j.process, wait, &code)) return -1;
 	SDL_DestroyProcess(j.process);
 	j.process = nullptr;
+	release_group(j);
 	std::error_code ec;
 	// built: the set and, written after it, the builder's report (the exit code alone is not
 	// enough: a background process has none)
 	if (code != 0 || !fs::is_regular_file(j.work / "vr.zip", ec) || !fs::is_regular_file(j.work / "build-report.txt", ec)) {
-		error = j.name == CUSTOM ? custom_failure_reason(j.log) : failure_reason(j.log);
+		const bool packed = !packed_builder().empty();
+		error = j.name == CUSTOM ? custom_failure_reason(j.log, packed) : failure_reason(j.log, packed);
 		fprintf(stderr, "course pack %s: the builder failed (exit %d): %s\n", j.name.c_str(), code, error.c_str());
+		if (error == STOPPED_AT_START) {
+			// (for a report on GitHub: what else is in its report, such as an emulator's lines)
+			std::ifstream in(j.log);
+			std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			for (char &c : all) if (c == '\r' || c == '\n') c = ' ';
+			if (all.size() > 300) all = all.substr(0, 297) + "...";
+			if (!all.empty()) fprintf(stderr, "course pack %s: its report: %s\n", j.name.c_str(), all.c_str());
+		}
 		fs::remove_all(j.work, ec);
 		return 1;
 	}
@@ -1515,6 +1696,10 @@ int poll(job &j, bool wait, std::string &error)
 		std::ofstream out(j.pack / VERSION_FILE);
 		out << SATURN_VERSION << (j.deluxe ? " 32x" : "") << "\n";
 	}
+	if (j.name == PS2) {
+		std::ofstream out(j.pack / VERSION_FILE);
+		out << PS2_VERSION << "\n";
+	}
 	fprintf(stderr, "course pack %s: built in %s (%d minutes)\n", j.name.c_str(), j.pack.string().c_str(), j.minutes());
 	return 0;
 }
@@ -1523,7 +1708,22 @@ int poll(job &j, bool wait, std::string &error)
 void stop(job &j)
 {
 	if (!j.process) return;
-	SDL_KillProcess(j.process, true);
+#ifdef _WIN32
+	// (all the builder's processes: see start)
+	if (j.group) TerminateJobObject(HANDLE(j.group), 1);
+	else SDL_KillProcess(j.process, true);
+	SDL_WaitProcess(j.process, true, nullptr);
+	if (j.group) remove_unpacked(unpack_folder(j)); // (not while the inner process can still run, else at the next build)
+	release_group(j);
+#else
+	// A soft stop (SIGTERM), and the hard kill only after 3 s. (The one-file builder of 0.8.1 and older: its outer process
+	// passed SIGTERM to the inner one and removed the folder it unpacked, but a hard kill of the outer process left the
+	// inner one building, GitHub issue 6.)
+	SDL_KillProcess(j.process, false);
+	bool ended = false;
+	for (int i = 0; i < 30 && !(ended = SDL_WaitProcess(j.process, false, nullptr)); ++i) SDL_Delay(100);
+	if (!ended) SDL_KillProcess(j.process, true);
+#endif
 	SDL_DestroyProcess(j.process);
 	j.process = nullptr;
 	fprintf(stderr, "course pack %s: the build was stopped\n", j.name.c_str());
@@ -1863,6 +2063,7 @@ struct local_display
 	~local_display()
 	{
 		crt_paint.release();
+		screen_picture.release();
 		for (auto *texture : glass) if (texture) SDL_DestroyTexture(texture);
 		if (renderer) SDL_DestroyRenderer(renderer);
 		if (window) SDL_DestroyWindow(window);
@@ -1871,6 +2072,7 @@ struct local_display
 	SDL_Renderer *renderer = nullptr;
 	window_fullscreen fullscreen;
 	crt::Colours crt_paint;
+	screen_composite screen_picture;
 	bool icon_set = false;
 	bool renderer_vulkan = false;
 	// A cabinet set up its compositor on this renderer. Then the textures and GPU handles of that cabinet (and the
@@ -1919,6 +2121,7 @@ struct local_cabinet
 	pad_state pad;
 	input_service_state service;
 	bool settings_dirty = false;
+	bool settings_save_failed = false;   // the two-cabinet loop: the last save of the changed settings failed (one message)
 	bool gpu_enabled = false, gpu_shared = false, compose_enabled = false, composed = false;
 	bool display_guest = false;  // set up on a display that another cabinet set up first
 	bool gpu_crashed = false, gpu_retry_pending = false, gpu_marker_owned = false;
@@ -1928,16 +2131,14 @@ struct local_cabinet
 	bool replay_camera_was = false;
 	bool replay_live_was = false, replay_vr_was = false;
 	int replay_target_was = 0;
-#ifdef __ANDROID__
 	bool arcade_picture_pending = false;
 	int next_arcade_frame = 0;
-#endif
 	std::string gpu_notice;
 	uint64_t gpu_failed = 0, replay_gpu_failed = 0;
 };
 
 int run_two_cabinets(model1::regions regions, const std::string &data_dir, const std::string &assets,
-					 int arg_scale, int arg_aspect, bool interp, cabinet_layout layout, int fullscreen)
+					 int arg_scale, int arg_aspect, bool interp, cabinet_layout layout, int fullscreen, bool bitmap_fonts)
 {
 	constexpr int monitor_slot = 4;
 	std::array<std::unique_ptr<local_cabinet>, 5> cabinets;
@@ -1959,6 +2160,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 	std::vector<uint8_t> lan_saved_eeprom;
 	std::vector<uint8_t> lan_saved_nvram_settings;
 	bool lan_leave_requested = false, lan_start_requested = false, lan_open_requested = false;
+	bool lan_open_plays_attract = false;
 	const bool on_demand = layout != cabinet_layout::windows;
 	int cabinet_count = on_demand ? 1 : 2;
 	const int max_players = local_info->max_players;
@@ -2077,6 +2279,9 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		c.host->standalone_cabinet = cabinet_count == 1 && p != monitor_slot;
 		c.host->race_replay_enabled = c.game->replay() != nullptr;
 		c.game->start(*c.host);
+		// vr-complete: in the save folder of the set, as the other saves (load_save)
+		if (!load_additional_saves(*c.game, c.save_dir, p == 0 && regions.save_subdirectory.empty() ? data_dir + "/two-cabinets/1" : ""))
+			return false;
 		if (*c.game->save_sidecar_name()) {
 			c.sidecar_path = c.save_dir + "/" + c.game->save_sidecar_name();
 			const bool exists = std::filesystem::exists(c.sidecar_path, ec);
@@ -2299,10 +2504,10 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		const bool split = layout != cabinet_layout::windows;
 		const std::string title = split ? host_window_title() :
 			std::string(host_window_title()) + " - Cabinet " + std::to_string(p + 1) + " (P/Esc pause both, F3 reset both)";
-		const int width = layout == cabinet_layout::side_by_side ? 1280 : split ? 800 : 640;
-		const int height = split ? (layout == cabinet_layout::side_by_side ? 480 : 600) : 480;
+		const float default_aspect = layout == cabinet_layout::side_by_side ? 8.0f / 3.0f : 4.0f / 3.0f;
+		const auto size = initial_window_size(c.config.scale, ASPECTS[c.config.aspect], default_aspect, split);
 		const bool start_fullscreen = fullscreen > 0 || (fullscreen < 0 && c.config.fullscreen);
-		c.display->window = SDL_CreateWindow(title.c_str(), width, height, SDL_WINDOW_RESIZABLE |
+		c.display->window = SDL_CreateWindow(title.c_str(), size.x, size.y, SDL_WINDOW_RESIZABLE |
 			(split ? SDL_WINDOW_HIGH_PIXEL_DENSITY : 0) | (hidden ? SDL_WINDOW_HIDDEN : 0) |
 			window_fullscreen::creation_flags(start_fullscreen));
 		if (!c.display->window) { fprintf(stderr, "two cabinets: window: %s\n", SDL_GetError()); return 1; }
@@ -2560,7 +2765,8 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		else {
 			c.display = std::make_shared<local_display>();
 			const std::string title = std::string(host_window_title()) + " - Live Monitor";
-			c.display->window = SDL_CreateWindow(title.c_str(), 640, 480,
+			const auto size = initial_window_size(c.config.scale, ASPECTS[c.config.aspect], 4.0f / 3.0f, true);
+			c.display->window = SDL_CreateWindow(title.c_str(), size.x, size.y,
 				SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
 			if (!c.display->window) { fprintf(stderr, "Live Monitor: window: %s\n", SDL_GetError()); return false; }
 			c.display->icon_set = set_window_icon(c.display->window);
@@ -2761,7 +2967,8 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 	game_menu join_overlay;
 	if (on_demand) {
 		if (!join_overlay.init(cabinets[0]->display->window, cabinets[0]->display->renderer, assets,
-			cabinets[0]->game->replay_wheel_image())) {
+			cabinets[0]->game->replay_wheel_image(),
+			bitmap_fonts ? cabinets[0]->game->menu_titles() : menu_title_images{})) {
 			fprintf(stderr, "two cabinets: could not initialize join overlay from %s\n", assets.c_str());
 			return 1;
 		}
@@ -2859,7 +3066,18 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		pack_queue.push_back({ course_packs::SATURN, course_packs::disc_of(data_dir, course_packs::SATURN) });
 		start_next_pack();
 	};
+	// The PS2 pack follows the version of the program with no question (PS2_VERSION, GitHub issue 8), before the unified
+	// pack. A build that failed is not tried again in this run: Enter on its row in Menu > Courses tries it.
+	bool ps2_tried = false;
+	auto queue_ps2 = [&] {
+		if (!has_course_packs || ps2_tried || pack_job.running() || !pack_queue.empty() ||
+			!course_packs::ps2_wanted(data_dir)) return;
+		ps2_tried = true;
+		pack_queue.push_back({ course_packs::PS2, course_packs::disc_of(data_dir, course_packs::PS2) });
+		start_next_pack();
+	};
 	queue_saturn();
+	queue_ps2();
 	queue_unified();
 	queue_arcade32x();
 	queue_custom();
@@ -3482,7 +3700,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 	auto game_page = [&] {
 		menu_page page{"Game", cabinet_count == 1 ? "" : local_info->shared_game_help, {}};
 		if (lan.in_room()) {
-			page.note = "Leave the LAN room before changing game or service settings.";
+			page.note = "Leave the LAN room before changing game settings.";
 			page.items.push_back(back_item());
 			return page;
 		}
@@ -3505,15 +3723,18 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			for (auto &item : cabinets[0]->game->game_menu_items())
 				page.items.push_back(std::move(item));
 		} else {
-			for (int player = 0; player < cabinet_count; player++)
+			for (int player = 0; player < cabinet_count; player++) {
+				if (cabinets[player]->game->cabinet_game_menu_items().empty()) continue;
 				page.items.push_back({player_name(player),
 					local_info->cabinet_game_help, {}, {},
 					[&, player] { join_overlay.push(cabinet_game_page(player)); }});
+			}
 			for (auto &item : cabinets[0]->game->shared_game_menu_items())
 				page.items.push_back(std::move(item));
 		}
-		page.items.push_back({"Reset game", "Restart the active cabinets, keeping all players and their settings.",
-			{}, {}, [&] { game_reset_requested = true; join_overlay.close(); }});
+		if (cabinets[0]->game->has_reset_game_menu())
+			page.items.push_back({"Reset game", "Restart the active cabinets, keeping all players and their settings.",
+				{}, {}, [&] { game_reset_requested = true; join_overlay.close(); }});
 		page.items.push_back(back_item());
 		return page;
 	};
@@ -3883,19 +4104,14 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 	bool resume_requested = false;
 	bool prepare_pause_replay = false;
 	bool watch_replay_requested = false;
+	bool quit_race_requested = false;
+	bool restart_race_requested = false;
 	bool menu_plays_attract = false;
-	// The pause menu of a solo race: Restart race (the race from its grid, as Shift+F3) and Quit race (the game from its
-	// title screen, as F3). Both run when the menu closes.
-	bool restart_race_requested = false, quit_race_requested = false;
-	auto add_race_items = [&](menu_page &page) {
-		if (cabinet_count != 1 || network_cabinet.active() || lan.role() != LAN_OFF ||
-			!cabinets[0]->game->in_active_race())
-			return;
-		if (cabinets[0]->game->supports_quick_restart_race())
-			page.items.push_back({"Restart race", "Start this race again from the grid, with the same course, car and settings.",
-				{}, {}, [&] { restart_race_requested = true; join_overlay.close(); }});
-		page.items.push_back({"Quit race", "End this race and go back to the title screen. Your settings stay.",
-			{}, {}, [&] { quit_race_requested = true; join_overlay.close(); }});
+	auto restart_race_item = [&] {
+		return menu_item{"Restart race", "Restart the solo race from the countdown.", {}, {}, [&] {
+			restart_race_requested = true;
+			join_overlay.close();
+		}};
 	};
 	auto solo_race_replay = [&] {
 		return cabinet_count == 1 && !network_cabinet.active() && lan.role() == LAN_OFF &&
@@ -3917,23 +4133,14 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			}});
 			if (solo_replay)
 				page.items.push_back({"Back to replay", "Close the menu and return to replay.", {}, {}, [&] { join_overlay.close(); }});
-			page.items.push_back({"Display", "Picture, quality, screen filter and colours.",
-				{}, {}, [&] { join_overlay.push(display_page()); }});
-			if (solo_replay)
-				page.items.push_back({"Sound", "Overall volume, music and effects.", {}, {}, [&] { join_overlay.push(sound_page()); }});
-			page.items.push_back({"Controls", "Configure each player's controller and keyboard.", {}, {},
-				[&] { join_overlay.push(controls_page()); }});
-			if (solo_replay) add_race_items(page);
-			page.items.push_back(quit_item([&] { running = false; }));
+			if (!solo_replay) page.items.push_back(quit_item([&] { running = false; }));
 			return page;
 		}
 		bool racing = false;
 		for (int p = 0; p < cabinet_count; ++p) racing |= cabinets[p]->game->in_active_race();
 		const bool solo_race = racing && cabinet_count == 1 && !network_cabinet.active() &&
 			lan.role() == LAN_OFF && cabinets[0]->game->replay();
-		if (menu_plays_attract)
-			page.items.push_back({"Close menu", "Close the menu and return to attract mode.", {}, {}, [&] { join_overlay.close(); }});
-		else
+		if (!menu_plays_attract)
 			page.items.push_back({solo_race ? "Resume race" : "Resume", "Return to the live game.", {}, {}, [&] {
 				resume_requested = host_game().name == "vr" && cabinet_count == 1 && !network_cabinet.active();
 				join_overlay.close();
@@ -3952,16 +4159,31 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				watch_replay_requested = true;
 				join_overlay.close();
 			}});
+		if (racing) {
+			page.items.push_back({"Settings", "Display, sound and controls.", {}, {}, [&] {
+				menu_page settings{"Settings", "", {}};
+				settings.items.push_back({"Display", "Picture, quality, screen filter and colours.",
+					{}, {}, [&] { join_overlay.push(display_page()); }});
+				settings.items.push_back({"Sound", "Overall volume, music and effects.", {}, {},
+					[&] { join_overlay.push(sound_page()); }});
+				settings.items.push_back({"Controls", "Configure each player's controller and keyboard.", {}, {},
+					[&] { join_overlay.push(controls_page()); }});
+				settings.items.push_back(back_item());
+				join_overlay.push(std::move(settings));
+			}});
+			if (solo_race && on_demand && !join_pending && cabinets[0]->game->supports_quick_restart_race())
+				page.items.push_back(restart_race_item());
+			page.items.push_back({"Quit race", "End the race and return to attract mode.", {}, {}, [&] {
+				quit_race_requested = true;
+				join_overlay.close();
+			}});
+			return page;
+		}
 		page.items.push_back({"Display", "Picture, quality, screen filter and colours.",
 			{}, {}, [&] { join_overlay.push(display_page()); }});
 		page.items.push_back({"Sound", "Overall volume, music and effects.", {}, {}, [&] { join_overlay.push(sound_page()); }});
 		page.items.push_back({"Controls", "Configure each player's controller and keyboard.", {}, {},
 			[&] { join_overlay.push(controls_page()); }});
-		if (racing) {
-			if (solo_race) add_race_items(page);
-			page.items.push_back(quit_item([&] { running = false; }));
-			return page;
-		}
 		page.items.push_back({"Game", local_info->game_help, {}, {},
 			[&] { join_overlay.push(game_page()); }});
 		if (has_course_packs && cabinet_count == 1 && lan.role() == LAN_OFF)
@@ -3991,7 +4213,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		}
 		if (cabinet_count == 1 && cabinets[0]->game->supports_lan())
 			page.items.push_back({"LAN", "Create or find a local-network room. No IP addresses required.", {}, {},
-				[&] { lan_open_requested = true; join_overlay.close(); }});
+				[&] { lan_open_requested = true; lan_open_plays_attract = menu_plays_attract; join_overlay.close(); }});
 		if (on_demand && cabinet_count > 1)
 			page.items.push_back({cabinet_count == 2 ? "Remove Player 2" : "Return to solo play",
 				"Save all players' settings and restart in single-player mode. Other players can join again with Start.",
@@ -4005,11 +4227,11 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				!network_cabinet.active() && !cabinets[0]->machine.free_cam() &&
 				race_replay_available(*cabinets[0]->game);
 			if (prepare_pause_replay && !cabinets[0]->replay_active) return;
-			menu_plays_attract = !paused && !network_cabinet.active() && lan.role() == LAN_OFF;
+			menu_plays_attract = !paused && (!network_cabinet.active() || host_game().name == "vr");
 			for (int p = 0; p < cabinet_count; ++p)
 				menu_plays_attract &= !cabinets[p]->replay_active && cabinets[p]->game->in_attract_mode();
 			join_overlay.open(main_page(), !menu_plays_attract);
-			if (network_cabinet.active() && network_cabinet.host()) {
+			if (network_cabinet.active() && network_cabinet.host() && !menu_plays_attract) {
 				network_cabinet.pause(true, SDL_GetTicks());
 				paused = true;
 			}
@@ -4023,6 +4245,10 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 	std::array<bool, 5> replay_picture_due{};
 	double replay_screen_hz = 0;
 	uint64_t replay_screen_hz_checked = 0;
+	double cabinet_screen_hz = 0;
+	uint64_t cabinet_screen_hz_checked = 0;
+	double cabinet_pass_avg = 0, cabinet_even_real = 0, cabinet_even_shown = 0;
+	double cabinet_measured_hz = 0;
 	int frames = 0;
 	bool perf_enabled = cabinets[0]->config.timings || getenv("M1_PERF") != nullptr;
 #if defined(__ANDROID__) && defined(M1_ALWAYS_FRAME_TIMINGS)
@@ -4052,6 +4278,15 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		for (auto &samples : perf_render_samples) samples.clear();
 	};
 	bg_saver saver(save_blob);
+	auto sync_local_game_data = [&] {
+		if (cabinet_count < 2 || !pair || network_cabinet.active()) return;
+		std::array<game_host *, 4> games{};
+		for (int p = 0; p < cabinet_count; ++p) {
+			if (cabinets[p]->replay_active) return;
+			games[p] = cabinets[p]->game.get();
+		}
+		games[0]->sync_local_game_data(std::span(games).first(cabinet_count));
+	};
 	auto nvram_for_save = [&](int player) {
 		auto &c = *cabinets[player];
 		auto nvram = c.machine.nvram();
@@ -4062,6 +4297,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		return nvram;
 	};
 	auto autosave = [&] {
+		sync_local_game_data();
 		for (int p = 0; p < instance_count(); p++) {
 			if (!cabinets[p]) continue;
 			auto &c = *cabinets[p];
@@ -4075,10 +4311,13 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				const auto text = c.game->save_sidecar();
 				saver.put(c.sidecar_path, text.data(), text.size());
 			}
+			for (const auto &extra : c.game->additional_saves())
+				saver.put(c.save_dir + "/" + extra.name, extra.data.data(), extra.data.size());
 		}
 	};
 	auto save = [&] {
 		saver.wait();
+		sync_local_game_data();
 		bool ok = true;
 		for (int p = 0; p < instance_count(); p++) {
 			if (!cabinets[p]) continue;
@@ -4099,6 +4338,11 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				const auto text = c->game->save_sidecar();
 				sidecar = save_blob(c->sidecar_path, reinterpret_cast<const uint8_t *>(text.data()), text.size());
 			}
+			for (const auto &extra : c->game->additional_saves())
+				if (!save_blob(c->save_dir + "/" + extra.name, extra.data.data(), extra.data.size())) {
+					fprintf(stderr, "two cabinets: could not save %s/%s\n", c->save_dir.c_str(), extra.name.c_str());
+					ok = false;
+				}
 			if (!nv || !ee || !config || !sidecar) { fprintf(stderr, "two cabinets: could not save %s\n", c->dir.c_str()); ok = false; }
 		}
 		for (int p = cabinet_count; on_demand && p < max_players; p++) {
@@ -4287,15 +4531,37 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			fprintf(stderr, "two cabinets: current picture: %s\n", SDL_GetError());
 			return false;
 		}
+		const bool menu_pass = join_overlay.is_open();
+		const bool fps_pass = join_overlay.fps_visible();
+		const bool effects_pass = fps_pass || join_overlay.toast_visible();
+		const bool composite_overlay = (menu_pass || effects_pass) &&
+			(first.config.crt_colours || first.config.brightness != 100 || first.config.gamma != 100);
+		if (composite_overlay && !first.display->screen_picture.begin(renderer)) {
+			fprintf(stderr, "two cabinets: begin linked overlay composition: %s\n", SDL_GetError());
+			return false;
+		}
 		if (first.texture) {
 			const SDL_FRect dst = cabinet_picture_rect({0, 0, width, height}, first.machine.aspect());
-			if (!first.display->crt_paint.draw(renderer, first.texture, &dst, first.config.crt_colours,
-				first.config.brightness, first.config.gamma)) {
+			if (!(composite_overlay ? SDL_RenderTexture(renderer, first.texture, nullptr, &dst) :
+				first.display->crt_paint.draw(renderer, first.texture, &dst, first.config.crt_colours,
+					first.config.brightness, first.config.gamma))) {
 				fprintf(stderr, "two cabinets: current picture: %s\n", SDL_GetError());
 				return false;
 			}
 		}
-		join_overlay.render();
+		join_overlay.set_picture_aspect(ASPECTS[first.config.aspect]);
+		join_overlay.render(nullptr, effects_pass ? game_menu::render_layer::effects : game_menu::render_layer::all);
+		if (composite_overlay) {
+			const SDL_FRect output{0, 0, float(width), float(height)};
+			if (!first.display->screen_picture.finish(renderer, output, first.display->crt_paint,
+				first.config.crt_colours, first.config.brightness, first.config.gamma)) {
+				fprintf(stderr, "two cabinets: finish linked overlay composition: %s\n", SDL_GetError());
+				return false;
+			}
+		}
+		if ((menu_pass || effects_pass) &&
+			!draw_filter(renderer, 0, {0, 0, width, height}, first.machine.aspect())) return false;
+		if (effects_pass) join_overlay.render(nullptr, game_menu::render_layer::other);
 		if (!SDL_RenderPresent(renderer)) {
 			fprintf(stderr, "two cabinets: current picture present: %s\n", SDL_GetError());
 			return false;
@@ -4353,7 +4619,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 	bool lan_booting = false;
 	uint64_t lan_boot_started = 0, lan_boot_frames = 0;
 	int lan_racers = 0;
-	auto finish_lan = [&](bool leave) {
+	auto finish_lan = [&](bool leave, bool show_menu = true) {
 		lan_booting = false;
 		lan_racers = 0;
 		const bool was_active = network_cabinet.active();
@@ -4386,9 +4652,12 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		paused = false;
 		fast_forward = false;
 		menu_was_open = false;
-		menu_plays_attract = false;
-		join_overlay.open(main_page());
-		join_overlay.push(lan_page());
+		menu_plays_attract = show_menu && (was_active || menu_plays_attract) &&
+			!cabinets[0]->replay_active && cabinets[0]->game->in_attract_mode();
+		if (show_menu) {
+			join_overlay.open(main_page(), !menu_plays_attract);
+			join_overlay.push(lan_page());
+		}
 		return true;
 	};
 	auto prepare_lan = [&](std::span<const uint8_t> bytes) {
@@ -4612,6 +4881,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		for (int p = 0; p < cabinet_count; p++) {
 			auto &c = *cabinets[p];
 			if (!c.replay_active) continue;
+			if (!c.replay_session->paused() && c.replay_session->clock().direction() == direction) continue;
 			const auto error = c.replay_session->set_direction(direction, SDL_GetTicksNS());
 			if (!error.empty()) {
 				if (join_overlay.ready()) join_overlay.toast("Replay seek failed: " + error);
@@ -4631,11 +4901,18 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			next_picture[p] = 0;
 		}
 	};
-	auto step_race_replays = [&] {
+	auto move_race_replays = [&](int player, int direction) {
+		if (!cabinets[player]->replay_active) return;
 		for (int p = 0; p < cabinet_count; p++) {
 			auto &c = *cabinets[p];
-			if (!c.replay_active || !c.replay_session->paused()) continue;
-			if (const auto error = c.replay_session->step(SDL_GetTicksNS()); !error.empty()) {
+			if (!c.replay_active) continue;
+			const bool stepping = c.replay_session->frame_stepping();
+			if (!stepping && !c.replay_session->paused() &&
+				c.replay_session->clock().direction() == direction) continue;
+			const auto now = SDL_GetTicksNS();
+			const auto error = stepping ? c.replay_session->step(direction, now)
+				: c.replay_session->set_direction(direction, now);
+			if (!error.empty()) {
 				if (join_overlay.ready()) join_overlay.toast("Replay seek failed: " + error);
 				else fprintf(stderr, "two cabinets: replay seek failed: %s\n", error.c_str());
 			}
@@ -4643,10 +4920,10 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		}
 	};
 	auto forward_race_replays = [&](int player) {
-		auto &c = *cabinets[player];
-		if (c.replay_active && c.replay_session->paused() && c.replay_player->target() < c.replay_player->length())
-			step_race_replays();
-		else change_replay_direction(1);
+		move_race_replays(player, 1);
+	};
+	auto rewind_race_replays = [&](int player) {
+		move_race_replays(player, -1);
 	};
 	auto change_cabinet_replay_camera = [&](int p, replay_session::camera_action action) {
 		auto &c = *cabinets[p];
@@ -4753,6 +5030,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			auto &c = cabinets[p];
 			c->game->after_frame(); samples = std::max(samples, c->machine.m_audio_out.size());
 		}
+		sync_local_game_data();
 		mixed.resize(samples);
 		for (size_t sample = 0; sample < samples; sample++) {
 			int sum = 0;
@@ -4805,14 +5083,13 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			if (open_local_pads())
 				for (int p = 0; p < cabinet_count; p++) cabinets[p]->pad = {};
 		}
-		bool replay_active = false;
-		for (int p = 0; p < cabinet_count; p++) replay_active = replay_active || cabinets[p]->replay_active;
+		const bool touch_replay_active = replay_active();
 		if (!touch_pc_mode || *touch_pc_mode != pc_mode || touch_menu_open != join_overlay.is_open() ||
-			touch_replay_open != replay_active) {
+			touch_replay_open != touch_replay_active) {
 			touch_menu_open = join_overlay.is_open();
 			touch_pc_mode = pc_mode;
-			touch_replay_open = replay_active;
-			android_touch_ui_state(touch_menu_open, *touch_pc_mode, replay_active);
+			touch_replay_open = touch_replay_active;
+			android_touch_ui_state(touch_menu_open, *touch_pc_mode, touch_replay_active);
 		}
 #endif
 		if (perf_enabled) ++perf_loops;
@@ -4925,6 +5202,8 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 							fprintf(stderr, "two cabinets: player=%d phase=%02x subphase=%02x role=%u participants=%u machine_frame=%llu\n",
 								p + 1, cabinet_status.phase, cabinet_status.subphase, cabinet_status.role,
 								cabinet_status.participants, (unsigned long long)cabinets[p]->machine.frame_number());
+							fprintf(stderr, "two cabinets: player=%d arcade_draws=%llu\n", p + 1,
+								(unsigned long long)cabinets[p]->machine.m_work.arcade_draws);
 							fprintf(stderr, "two cabinets: picture player=%d aspect=%.6f picture_shape=%d\n",
 								p + 1, cabinets[p]->machine.aspect(), cabinets[p]->config.aspect);
 							if (cabinets[p]->replay_active) {
@@ -5302,7 +5581,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 						case replay_control_action::restart: restart_race_replays(); continue;
 						case replay_control_action::slower: change_replay_speed(-1); continue;
 						case replay_control_action::faster: change_replay_speed(1); continue;
-						case replay_control_action::rewind: change_replay_direction(-1); continue;
+						case replay_control_action::rewind: rewind_race_replays(player); continue;
 						case replay_control_action::forward_direction: change_replay_direction(1); continue;
 						case replay_control_action::forward:
 							forward_race_replays(player);
@@ -5429,7 +5708,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 					continue;
 				if (replay_active && !free_camera_machine(0).free_cam() &&
 					(replay_key == replay_control_action::rewind || replay_key == replay_control_action::forward)) {
-					if (replay_key == replay_control_action::rewind) change_replay_direction(-1);
+					if (replay_key == replay_control_action::rewind) rewind_race_replays(replay_player);
 					else forward_race_replays(replay_player);
 					continue;
 				}
@@ -5452,6 +5731,12 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 					}
 				if ((!replay_active && event.key.scancode == SDL_SCANCODE_P) ||
 					replay_key == replay_control_action::end) {
+					if (host_game().name == "vr" && !replay_active && !paused) {
+						bool attract = true;
+						for (int p = 0; p < cabinet_count; ++p)
+							attract &= cabinets[p]->game->in_attract_mode();
+						if (attract) continue;
+					}
 					if (network_cabinet.active() && !replay_active) {
 						if (network_cabinet.host()) network_cabinet.pause(!network_cabinet.paused() ||
 							network_cabinet.countdown() != 0, SDL_GetTicks());
@@ -5520,8 +5805,10 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				}
 			} else if (event.type == SDL_EVENT_RENDER_DEVICE_RESET) {
 				for (int p = 0; p < instance_count(); p++)
-					if (cabinets[p] && cabinets[p]->display)
+					if (cabinets[p] && cabinets[p]->display) {
 						cabinets[p]->display->crt_paint.lost();
+						cabinets[p]->display->screen_picture.release();
+					}
 				for (int p = 0; p < instance_count(); p++) {
 					if (!cabinets[p]) continue;
 					auto &c = cabinets[p];
@@ -5546,8 +5833,9 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		const bool replay_menu_held = join_overlay.is_open() || menu_was_open;
 		if (join_overlay.is_open() != menu_was_open) {
 			menu_was_open = join_overlay.is_open();
+			const bool attract_menu = menu_plays_attract;
 			if (!menu_was_open) menu_plays_attract = false;
-			if (network_cabinet.active() && network_cabinet.host())
+			if (network_cabinet.active() && network_cabinet.host() && !attract_menu)
 				network_cabinet.pause(menu_was_open, SDL_GetTicks());
 			paused = ((menu_was_open && !menu_plays_attract) || replay_pauses_live) && !network_cabinet.active();
 			if (audio) {
@@ -5580,6 +5868,16 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				bool dirty = false;
 				for (int p = 0; p < instance_count(); p++) if (cabinets[p]) dirty = dirty || cabinets[p]->settings_dirty;
 				if (dirty && quit_after < 0 && !save()) return 1;
+				const bool quit_race = quit_race_requested;
+				quit_race_requested = false;
+				if (quit_race) {
+					stop_race_replays();
+					paused = false;
+					if (network_cabinet.active()) {
+						if (!finish_lan(true, false)) return 1;
+					} else game_restart = true;
+					if (audio) SDL_ResumeAudioStreamDevice(audio.get());
+				}
 				if (shape_restart || game_restart || remove_player2_requested) {
 					shape_restart = false;
 					if (!reset_both(remove_player2_requested)) return 1;
@@ -5622,27 +5920,24 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				if (audio) SDL_ResumeAudioStreamDevice(audio.get());
 			}
 		}
+		if (restart_race_requested) {
+			restart_race_requested = false;
+			stop_race_replays();
+			paused = false;
+			restart_solo_race(true);
+			if (audio) SDL_ResumeAudioStreamDevice(audio.get());
+		}
 		if (watch_replay_requested) {
 			watch_replay_requested = false;
 			start_race_replays(false, true);
 		}
-		if (restart_race_requested || quit_race_requested) {
-			const bool restart = restart_race_requested;
-			restart_race_requested = quit_race_requested = false;
-			stop_race_replays();
-			paused = false;
-			if (restart) restart_solo_race(false);
-			else if (!reset_both()) return 1;
-			frame_clock.reset();
-			last = SDL_GetTicksNS();
-			if (audio) SDL_ResumeAudioStreamDevice(audio.get());
-			fprintf(stderr, "two cabinets: %s from the pause menu\n", restart ? "restart race" : "quit race");
-		}
 		if (lan_open_requested) {
 			lan_open_requested = false;
 			ensure_lan_name();
-			menu_plays_attract = false;
-			join_overlay.open(main_page());
+			menu_plays_attract = lan_open_plays_attract && !paused &&
+				(!network_cabinet.active() || host_game().name == "vr") &&
+				!cabinets[0]->replay_active;
+			join_overlay.open(main_page(), !menu_plays_attract);
 			join_overlay.push(lan_page());
 		}
 		if (((join_overlay.is_open() && !menu_plays_attract) || replay_pauses_live) && !network_cabinet.active()) paused = true;
@@ -5708,7 +6003,8 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		}
 		const uint64_t now = SDL_GetTicksNS();
 		if (wake_clock.update()) {
-			fprintf(stderr, "clock: sleep-inclusive clock detected a gap; restarting playback\n");
+			if (audio_debug_enabled())
+				fprintf(stderr, "clock: sleep-inclusive clock detected a gap; restarting playback\n");
 			const bool replay_active_now = replay_active();
 			sound_recovery.update(audio, sound_spec, hidden ? 0 : 1,
 				(!paused || replay_active_now) && !fast_forward && !menu_plays_attract,
@@ -5724,14 +6020,48 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 		const double elapsed = std::min(0.1, double(now - last) / 1e9);
 		if (audio && !replay_active() && !set_audio_playback_speed(audio.get(), 1)) return 1;
 		last = now;
-		if (paused) frame_clock.reset();
+		if (paused) {
+			frame_clock.reset();
+			cabinet_pass_avg = cabinet_even_real = cabinet_even_shown = 0;
+		}
 		else if ((fast_forward && !menu_plays_attract) || lan_booting) {
 			frame_clock.reset();
+			cabinet_pass_avg = cabinet_even_real = cabinet_even_shown = 0;
 			frame_clock.update(4.0 / FRAME_HZ);
 		} else {
 			const double frame_bytes = double(m1audio::OUT_RATE) / FRAME_HZ * 2 * sizeof(int16_t);
-			frame_clock.update(elapsed, audio && !menu_plays_attract ? SDL_GetAudioStreamQueued(audio.get()) / frame_bytes : -1);
+			double paced_elapsed = elapsed;
+			if (now - cabinet_screen_hz_checked > 1000000000ull) {
+				cabinet_screen_hz_checked = now;
+				if (const SDL_DisplayMode *mode =
+					SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(cabinets[0]->display->window)))
+					cabinet_screen_hz = mode ? mode->refresh_rate : 0;
+			}
+			int cabinet_vsync = 0;
+			const bool cabinet_visible = !hidden &&
+				!(SDL_GetWindowFlags(cabinets[0]->display->window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED));
+			const bool cabinet_vsync_on = SDL_GetRenderVSync(cabinets[0]->display->renderer, &cabinet_vsync) &&
+				cabinet_vsync != 0;
+			const bool cabinet_smooth = cabinet_count > 0 &&
+				std::all_of(cabinets.begin(), cabinets.begin() + cabinet_count,
+					[](const auto &cabinet) { return cabinet && cabinet->machine.smooth() && !cabinet->replay_active; });
+			static const bool cabinet_no_even = getenv("M1_NO_EVEN_PACE") != nullptr;
+			const double cabinet_refresh_hz = !cabinet_no_even && cabinet_visible && cabinet_vsync_on &&
+				cabinet_smooth ? cabinet_screen_hz : 0;
+			paced_elapsed = refresh_paced_elapsed(paced_elapsed, cabinet_refresh_hz, cabinet_pass_avg,
+				cabinet_even_real, cabinet_even_shown);
+			cabinet_measured_hz = measured_refresh_hz(cabinet_pass_avg, cabinet_refresh_hz);
+			frame_clock.update(paced_elapsed,
+				audio && !menu_plays_attract ? SDL_GetAudioStreamQueued(audio.get()) / frame_bytes : -1);
 		}
+		auto arcade_skip_allowed = [&](const local_cabinet &c) {
+#ifdef __ANDROID__
+			return !c.machine.smooth() && !lan_booting;
+#else
+			return !c.machine.smooth() && !lan_booting &&
+				&c != cabinets[monitor_slot].get() && !c.replay_active;
+#endif
+		};
 		bool lan_waiting = false;
 		while (frame_clock.due() && (quit_after < 0 || frames < quit_after)) {
 			if (network_cabinet.paused()) {
@@ -5758,14 +6088,12 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				lan_waiting = true;
 				break;
 			}
-#ifdef __ANDROID__
 			std::array<bool, 5> arcade_draws{};
-#endif
 			for (int p = 0; p < cabinet_count; p++) {
 				auto &c = *cabinets[p];
+				c.machine.set_attract_menu_open(join_overlay.is_open() && menu_plays_attract);
 				c.machine.set_parts_mode(c.compose_enabled);
-#ifdef __ANDROID__
-				const bool arcade_skip = !c.machine.smooth() && !lan_booting;
+				const bool arcade_skip = arcade_skip_allowed(c);
 				if (arcade_skip && c.gpu_enabled && c.machine.gpu3d_target())
 					prepare_gpu_targets(c);
 				c.machine.set_arcade_parts_mode(arcade_skip && c.compose_enabled &&
@@ -5778,9 +6106,9 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 					c.arcade_picture_pending = false;
 					c.next_arcade_frame = frames;
 				}
-#endif
 				read_cabinet_inputs(p);
 				c.game->before_frame();
+				if (menu_plays_attract) suppress_game_inputs(c.machine);
 			}
 			if (paused || controller_restart_pending) {
 				frame_clock.reset();
@@ -5809,13 +6137,11 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			display_trace.log("simulation begin", cabinets[0]->display->window);
 			run_frame();
 			display_trace.log("simulation returned", cabinets[0]->display->window);
-#ifdef __ANDROID__
 			for (int p = 0; p < cabinet_count; p++)
 				if (arcade_draws[p]) {
 					cabinets[p]->arcade_picture_pending = true;
 					cabinets[p]->next_arcade_frame = frames + 2;
 				}
-#endif
 			if (!finish_frame(lan_boot_frame, perf_enabled ? SDL_GetTicksNS() - frame_started : 0)) return 1;
 			if (network_cabinet.active() && !network_cabinet.update(lan, SDL_GetTicks(), cabinets[0]->machine)) {
 				if (!finish_lan(false)) return 1;
@@ -6046,8 +6372,17 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			viewports[p] = viewport;
 			if (viewport.w <= 0 || viewport.h <= 0) continue;
 			const float max_aspect = monitor_above() && cabinet_count < 3 &&
-				(p == monitor_slot || cabinet_count == 1) ? 64.0f / 9 : 32.0f / 9;
-			const float aspect = std::clamp(float(viewport.w) / viewport.h, 4.0f / 3, max_aspect);
+				(p == monitor_slot || cabinet_count == 1) ? 64.0f / 9 : 48.0f / 9;
+			const float composition_aspect = ASPECTS[c.config.aspect] > 0 ? ASPECTS[c.config.aspect] :
+				std::clamp(float(width) / height, 4.0f / 3, 48.0f / 9);
+			const bool triple_composition = composition_aspect >= 48.0f / 9;
+			const float aspect = cabinet_picture_aspect(viewport, max_aspect, triple_composition);
+			float hud_safe_aspect = 0;
+			if ((p == monitor_slot || (p == 0 && cabinet_count == 1)) && monitor_above() && triple_composition) {
+				const auto composition = cabinet_picture_rect({0, 0, width, height}, composition_aspect);
+				const auto picture = cabinet_picture_rect(viewport, aspect);
+				hud_safe_aspect = cabinet_center_display_aspect(composition, picture, aspect);
+			}
 			picture_aspects[p] = aspect;
 			if (shot_due) {
 				const auto picture = cabinet_picture_rect(viewport, aspect);
@@ -6060,33 +6395,44 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			}
 			const bool replay_active = c.replay_active && bool(c.replay_machine) && !c.replay_player->seeking();
 			const float current_aspect = replay_active ? c.replay_machine->aspect() : c.machine.aspect();
-			const bool shape_changed = std::fabs(current_aspect - aspect) > 0.001f;
+			const bool shape_changed = std::fabs(current_aspect - aspect) > 0.001f ||
+				(current_aspect >= 48.0f / 9) != (aspect >= 48.0f / 9);
+			const bool hud_changed = c.machine.set_hud_safe_aspect(hud_safe_aspect);
+			const bool replay_hud_changed = replay_active && c.replay_machine->set_hud_safe_aspect(hud_safe_aspect);
 			const bool picture_waiting = replay_active ? next_picture[p] && !replay_picture_due[p] :
 				picture_now < next_picture[p];
-			if (picture_waiting && (c.texture || c.composed) && !shape_changed &&
+			if (picture_waiting && (c.texture || c.composed) && !shape_changed && !hud_changed && !replay_hud_changed &&
 				!shot_due && !screenshot_pending) continue;
-			next_picture[p] = next_cabinet_picture(next_picture[p], picture_now, c.config.fps);
+			int live_vsync = 0;
+			static const bool live_no_even = getenv("M1_NO_EVEN_PACE") != nullptr;
+			const bool live_visible = !hidden &&
+				!(SDL_GetWindowFlags(c.display->window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED));
+			const double live_nominal_hz = !live_no_even && live_visible && cabinet_screen_hz > 0 &&
+				SDL_GetRenderVSync(c.display->renderer, &live_vsync) && live_vsync != 0 &&
+				c.machine.smooth() && !c.replay_active ? cabinet_screen_hz : 0;
+			const double live_refresh_hz = live_nominal_hz > 0 ? cabinet_measured_hz > 0 ?
+				cabinet_measured_hz : live_nominal_hz : 0;
+			next_picture[p] = next_cabinet_picture(next_picture[p], picture_now, c.config.fps, live_refresh_hz);
 			if (lan_booting) {
 				updated[p] = true;
 				continue;
 			}
 			const uint64_t render_started = perf_enabled ? SDL_GetTicksNS() : 0;
-			if (shape_changed) {
+			if (shape_changed || hud_changed || replay_hud_changed) {
 				display_trace.log("aspect change/redraw begin", c.display->window);
-				c.machine.set_aspect(aspect); c.machine.redraw();
+				if (shape_changed) c.machine.set_aspect(aspect);
+				c.machine.redraw();
 				if (replay_active) {
-					c.replay_machine->set_aspect(aspect);
+					if (shape_changed) c.replay_machine->set_aspect(aspect);
 					c.replay_machine->redraw();
 				}
 				display_trace.log("aspect change/redraw returned", c.display->window);
 			}
-#ifdef __ANDROID__
-			if (!replay_active && !c.machine.smooth() && !c.arcade_picture_pending &&
-				!shape_changed && (c.texture || c.composed)) {
+			if (!replay_active && arcade_skip_allowed(c) && !c.arcade_picture_pending &&
+				!shape_changed && !hud_changed && (c.texture || c.composed)) {
 				updated[p] = join_overlay.is_open() || shot_due || screenshot_pending;
 				continue;
 			}
-#endif
 			bool composed = false;
 			bool whole_picture = true;
 			if (replay_active) {
@@ -6171,8 +6517,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				}
 			} else if (!replay_active && c.machine.smooth())
 				c.machine.render_smooth(double(c.machine.frame_number() - 1) + frame_clock.fraction());
-#ifdef __ANDROID__
-			else if (!replay_active && !shape_changed && c.arcade_picture_pending) {
+			else if (!replay_active && arcade_skip_allowed(c) && !shape_changed && c.arcade_picture_pending) {
 				if (const auto *parts = c.machine.arcade_parts()) {
 					const int aa = c.machine.render_scale() / std::max(1, c.config.scale);
 					composed = c.compose_enabled &&
@@ -6190,7 +6535,6 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				}
 			}
 			c.arcade_picture_pending = false;
-#endif
 			if (c.gpu_enabled && (c.machine.m_g3.failed > c.gpu_failed ||
 				(c.replay_machine && c.replay_machine->m_g3.failed > c.replay_gpu_failed))) {
 				if (c.replay_machine) c.replay_gpu_failed = c.replay_machine->m_g3.failed;
@@ -6246,41 +6590,8 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				fprintf(stderr, "two cabinets: clear: %s\n", SDL_GetError());
 				return 1;
 			}
-			display_trace.log("clear returned; picture/filter draw begin", window);
-			for (int view = 0; view < instance_count(); view++) {
-				if (!cabinets[view]) continue;
-				if (cabinets[view]->display != cabinets[p]->display) continue;
-				if (lan_booting) continue;
-				auto &cabinet = *cabinets[view];
-				SDL_Texture *picture = cabinet.composed
-					? (cabinet.machine.render_scale() == cabinet.config.scale ? cabinet.compose.target() : cabinet.compose.resolved())
-					: cabinet.texture;
-				const SDL_FRect dst = cabinet_picture_rect(viewports[view], picture_aspects[view]);
-				if (!cabinet.display->crt_paint.draw(renderer, picture, &dst,
-					cabinet.config.crt_colours, cabinet.config.brightness, cabinet.config.gamma)) {
-					fprintf(stderr, "two cabinets: draw cabinet %d: %s\n", view + 1, SDL_GetError());
-					return 1;
-				}
-				if (!draw_filter(renderer, view, viewports[view], picture_aspects[view])) return 1;
-			}
-			display_trace.log("picture/filter draw returned", window);
-			if (screenshot_pending && p == 0) {
-				const std::string folder = data_dir + "/Screenshots";
-				std::error_code ec;
-				std::filesystem::create_directories(folder, ec);
-				if (ec) { fprintf(stderr, "two cabinets: screenshot folder: %s\n", ec.message().c_str()); return 1; }
-				std::string path;
-				bool exists = false;
-				do {
-					char name[64];
-					snprintf(name, sizeof name, "/%s_%04d.png", host_game().name.data(), ++screenshot_number);
-					path = folder + name;
-					exists = std::filesystem::exists(path, ec);
-					if (ec) { fprintf(stderr, "two cabinets: screenshot path: %s\n", ec.message().c_str()); return 1; }
-				} while (exists);
-				if (!save_picture(renderer, path)) return 1;
-				screenshot_pending = false;
-			}
+			int replay_view = -1;
+			SDL_FRect replay_viewport{};
 			if (on_demand && p == 0) {
 				std::string notice;
 				// A course build in the background (batch 7c, a release for everyone): its progress in the window, so a
@@ -6299,12 +6610,10 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 					build_notice = "Building " + what + (step.empty() ? std::string("...") : ": " + step);
 				}
 				notice = build_notice;
-				bool replay_notice_active = false;
 				bool progress_ready = true;
-				SDL_FRect replay_viewport{};
 				for (int player = 0; player < cabinet_count; player++)
 					if (cabinets[player]->replay_active) {
-						replay_notice_active = true;
+						replay_view = player;
 						const auto &c = *cabinets[player];
 						replay_viewport = cabinet_picture_rect(viewports[player], picture_aspects[player]);
 						progress_ready = join_overlay.set_replay_progress(
@@ -6324,22 +6633,129 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 						} else progress_ready = false;
 						break;
 					}
-				if (!replay_notice_active) join_overlay.clear_replay_inputs();
-				const bool paused_notice_active = !replay_notice_active && paused && host_game().name == "vr" &&
+				if (replay_view < 0) join_overlay.clear_replay_inputs();
+				const bool paused_notice_active = replay_view < 0 && paused && host_game().name == "vr" &&
 					cabinet_count == 1 && !network_cabinet.active();
 				if (paused_notice_active) notice = "Paused";
 				for (int view = 0; view < instance_count(); view++)
-					if (!replay_notice_active && cabinets[view] && !cabinets[view]->gpu_notice.empty())
+					if (replay_view < 0 && cabinets[view] && !cabinets[view]->gpu_notice.empty())
 						notice += (notice.empty() ? "" : "\n") +
 							(view == monitor_slot ? std::string("Live Monitor: ") : cabinet_count == 1 ? "" : player_name(view) + ": ") +
 							cabinets[view]->gpu_notice;
-				if (!progress_ready || (!replay_notice_active && !join_overlay.set_notice(notice, false, paused_notice_active
+				if (!progress_ready || (replay_view < 0 && !join_overlay.set_notice(notice, false, paused_notice_active
 					? game_menu::notice_style::notification : game_menu::notice_style::banner))) {
 					fprintf(stderr, "two cabinets: session status notice unavailable\n");
 					return 1;
 				}
+				join_overlay.set_picture_aspect(ASPECTS[cabinets[0]->config.aspect]);
+			}
+			const bool menu_pass = on_demand && p == 0 && join_overlay.is_open();
+			const bool fps_pass = on_demand && p == 0 && join_overlay.fps_visible();
+			const bool toast_pass = on_demand && p == 0 && join_overlay.toast_visible();
+			const bool full_overlay_pass = menu_pass || fps_pass || toast_pass;
+			const bool replay_hud_pass = replay_view >= 0 && !join_overlay.is_open() &&
+				join_overlay.replay_inputs_enabled();
+			const SDL_FRect fps_viewport = replay_view >= 0 ? replay_viewport :
+				cabinet_picture_rect(viewports[0], picture_aspects[0]);
+			display_trace.log("clear returned; picture/filter draw begin", window);
+			const auto draw_picture = [&](int view, bool with_replay) {
+				auto &cabinet = *cabinets[view];
+				SDL_Texture *picture = cabinet.composed
+					? (cabinet.machine.render_scale() == cabinet.config.scale ? cabinet.compose.target() : cabinet.compose.resolved())
+					: cabinet.texture;
+				const SDL_FRect dst = cabinet_picture_rect(viewports[view], picture_aspects[view]);
+				const bool composite_replay = with_replay &&
+					(cabinet.config.crt_colours || cabinet.config.brightness != 100 || cabinet.config.gamma != 100);
+				if (composite_replay && !cabinet.display->screen_picture.begin(renderer)) {
+					fprintf(stderr, "two cabinets: begin replay composition: %s\n", SDL_GetError());
+					return false;
+				}
+				if (!(composite_replay ? SDL_RenderTexture(renderer, picture, nullptr, &dst) :
+					cabinet.display->crt_paint.draw(renderer, picture, &dst,
+						cabinet.config.crt_colours, cabinet.config.brightness, cabinet.config.gamma))) {
+					fprintf(stderr, "two cabinets: draw cabinet %d: %s\n", view + 1, SDL_GetError());
+					return false;
+				}
+				if (with_replay) join_overlay.render(&replay_viewport, game_menu::render_layer::effects);
+				if (composite_replay && !cabinet.display->screen_picture.finish(renderer, dst, cabinet.display->crt_paint,
+					cabinet.config.crt_colours, cabinet.config.brightness, cabinet.config.gamma)) {
+					fprintf(stderr, "two cabinets: finish replay composition: %s\n", SDL_GetError());
+					return false;
+				}
+				return draw_filter(renderer, view, viewports[view], picture_aspects[view]);
+			};
+			const bool screenshot_before_replay = replay_hud_pass && screenshot_pending && p == 0;
+			if (!full_overlay_pass || screenshot_pending)
+				for (int view = 0; view < instance_count(); view++) {
+					if (!cabinets[view] || cabinets[view]->display != cabinets[p]->display || lan_booting) continue;
+					if (!draw_picture(view, replay_hud_pass && view == replay_view && !screenshot_before_replay)) return 1;
+				}
+			display_trace.log("picture/filter draw returned", window);
+			if (screenshot_pending && p == 0) {
+				const std::string folder = data_dir + "/Screenshots";
+				std::error_code ec;
+				std::filesystem::create_directories(folder, ec);
+				if (ec) { fprintf(stderr, "two cabinets: screenshot folder: %s\n", ec.message().c_str()); return 1; }
+				std::string path;
+				bool exists = false;
+				do {
+					char name[64];
+					snprintf(name, sizeof name, "/%s_%04d.png", host_game().name.data(), ++screenshot_number);
+					path = folder + name;
+					exists = std::filesystem::exists(path, ec);
+					if (ec) { fprintf(stderr, "two cabinets: screenshot path: %s\n", ec.message().c_str()); return 1; }
+				} while (exists);
+				if (!save_picture(renderer, path)) return 1;
+				screenshot_pending = false;
+			}
+			if (screenshot_before_replay && !full_overlay_pass && !lan_booting && !draw_picture(replay_view, true)) return 1;
+			if (on_demand && p == 0) {
 				display_trace.log("menu render begin", window);
-				join_overlay.render(replay_notice_active ? &replay_viewport : nullptr);
+				if (full_overlay_pass) {
+					const auto &config = cabinets[0]->config;
+					const bool composite_menu = config.crt_colours || config.brightness != 100 || config.gamma != 100;
+					if (composite_menu && !cabinets[p]->display->screen_picture.begin(renderer)) {
+						fprintf(stderr, "two cabinets: begin overlay composition: %s\n", SDL_GetError());
+						return 1;
+					}
+					for (int view = 0; view < instance_count(); view++) {
+						if (!cabinets[view] || cabinets[view]->display != cabinets[p]->display || lan_booting) continue;
+						auto &cabinet = *cabinets[view];
+						SDL_Texture *picture = cabinet.composed
+							? (cabinet.machine.render_scale() == cabinet.config.scale ? cabinet.compose.target() : cabinet.compose.resolved())
+							: cabinet.texture;
+						const SDL_FRect dst = cabinet_picture_rect(viewports[view], picture_aspects[view]);
+						if (!SDL_RenderTexture(renderer, picture, nullptr, &dst)) {
+							fprintf(stderr, "two cabinets: draw menu background: %s\n", SDL_GetError());
+							return 1;
+						}
+					}
+					join_overlay.render(replay_view >= 0 ? &replay_viewport : nullptr,
+						menu_pass ? game_menu::render_layer::all : game_menu::render_layer::effects, &fps_viewport);
+					if (composite_menu) {
+						int width = 0, height = 0;
+						if (!SDL_GetRenderOutputSize(renderer, &width, &height)) {
+							fprintf(stderr, "two cabinets: menu output size: %s\n", SDL_GetError());
+							return 1;
+						}
+						const SDL_FRect output{0, 0, float(width), float(height)};
+						if (!cabinets[p]->display->screen_picture.finish(renderer, output, cabinets[p]->display->crt_paint,
+							config.crt_colours, config.brightness, config.gamma)) {
+							fprintf(stderr, "two cabinets: finish overlay composition: %s\n", SDL_GetError());
+							return 1;
+						}
+					}
+					for (int view = 0; view < instance_count(); view++)
+						if (cabinets[view] && cabinets[view]->display == cabinets[p]->display &&
+							!draw_filter(renderer, view, viewports[view], picture_aspects[view])) return 1;
+					if (fps_pass || toast_pass)
+						join_overlay.render(replay_view >= 0 ? &replay_viewport : nullptr,
+							game_menu::render_layer::other, &fps_viewport);
+				} else {
+					join_overlay.render(replay_view >= 0 ? &replay_viewport : nullptr,
+						replay_hud_pass && !lan_booting ? game_menu::render_layer::other : game_menu::render_layer::all,
+						&fps_viewport);
+				}
 				display_trace.log("menu render returned", window);
 			}
 			if (shot_due && p == 0) {
@@ -6355,11 +6771,9 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 				if (!paused && !controller_restart_pending && !join_overlay.is_open() && !shape_restart &&
 					!cabinets[0]->service.left_test_menu) {
 					machine.set_parts_mode(cabinets[0]->compose_enabled);
-#ifdef __ANDROID__
 					machine.set_arcade_parts_mode(false);
 					machine.set_arcade_skip_mode(false);
 					machine.set_arcade_draw_next(true);
-#endif
 					start_ahead(false);
 				}
 			}
@@ -6433,15 +6847,23 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			reset_perf();
 		}
 		if (quit_after < 0 && now >= next_save) { autosave(); next_save = now + 60000000000ull; }
-		// A change of the settings while the menu is closed (the result of a championship race, a pack that a build
-		// ended): the settings file is written at once, so the change stays when the program does not close normally.
+		// A setting that changes while the menu is closed (F9, the full-screen key, a closed Live Monitor window, a join,
+		// the result of a championship race, a pack that a build ended):
+		// the settings file is written at once, so the change stays when the program does not close normally. (With the
+		// menu open, its close writes the settings with the rest of the save.)
 		if (quit_after < 0 && !join_overlay.is_open())
 			for (int p = 0; p < instance_count(); p++) {
 				if (!cabinets[p] || !cabinets[p]->settings_dirty) continue;
 				auto &c = cabinets[p];
 				if (p < cabinet_count) c->config.ctl[0] = bindings[p];
-				if (c->config.save(p == 0 ? data_dir + "/settings.ini" : c->dir + "/settings.ini", *c->game)) c->settings_dirty = false;
-				else { fprintf(stderr, "two cabinets: could not save the settings of %s\n", c->dir.c_str()); c->settings_dirty = false; }
+				// (a save that fails keeps the flag: the next loop tries again, and the message comes once)
+				if (c->config.save(p == 0 ? data_dir + "/settings.ini" : c->dir + "/settings.ini", *c->game)) {
+					c->settings_dirty = false;
+					c->settings_save_failed = false;
+				} else if (!c->settings_save_failed) {
+					fprintf(stderr, "two cabinets: could not save the settings of %s (trying again)\n", c->dir.c_str());
+					c->settings_save_failed = true;
+				}
 			}
 		// a course pack's build: done or failed, then the next one waiting
 		if (pack_job.running()) {
@@ -6465,6 +6887,7 @@ int run_two_cabinets(model1::regions regions, const std::string &data_dir, const
 			}
 			if (state >= 0) start_next_pack();
 			if (!pack_job.running()) queue_saturn();
+			if (!pack_job.running()) queue_ps2();
 			if (state == 0 && !unified) queue_unified();
 			if (!pack_job.running()) queue_arcade32x();
 			if (!pack_job.running()) queue_custom();
@@ -6604,6 +7027,7 @@ int main(int argc, char **argv)
 	}
 	// the command line wins over settings.ini, which is found in the data directory
 	int arg_scale = 0, arg_aspect = -1, arg_full = -1;
+	bool bitmap_fonts = true;
 #ifdef M1_NATIVE
 	bool interp = false;
 #else
@@ -6626,6 +7050,13 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
 		if (a == "--scale" && i + 1 < argc) arg_scale = atoi(argv[++i]);
+		else if (a == "--ui-font") {
+			if (++i == argc || (strcmp(argv[i], "bitmap") && strcmp(argv[i], "ttf"))) {
+				fprintf(stderr, "--ui-font needs bitmap or ttf\n");
+				return 2;
+			}
+			bitmap_fonts = !strcmp(argv[i], "bitmap");
+		}
 		else if (a == "--split-screen" || a == "--local-multiplayer") split_screen = true;
 		else if (a == "--split-layout") {
 			if (++i == argc || (strcmp(argv[i], "side-by-side") && strcmp(argv[i], "top-bottom"))) {
@@ -6873,7 +7304,7 @@ int main(int argc, char **argv)
 	if (local_pair_mode) {
 #ifdef M1_NATIVE
 		return run_two_cabinets(std::move(game), dir, find_assets(), arg_scale, arg_aspect, interp,
-			(split_screen || automatic_local_multiplayer) ? layout : cabinet_layout::windows, arg_full);
+			(split_screen || automatic_local_multiplayer) ? layout : cabinet_layout::windows, arg_full, bitmap_fonts);
 #else
 		fprintf(stderr, "two-cabinet modes require the native host build\n");
 		return 2;
@@ -6967,8 +7398,8 @@ int main(int argc, char **argv)
 #endif
 	if (link_player) m.enable_link([&](const m1comm::memory &out, m1comm::memory &in) { return link.exchange(out, in); });
 	m.enable_sound();
-	// antialiasing draws larger and averages down: within 8x the arcade's size in all (at 32:9 that is
-	// already 10,576 x 3,072 and about 600 MB of buffers; more would fail on ordinary machines)
+	// antialiasing draws larger and averages down: within 8x the arcade's size in all (at 48:9 that is
+	// already 15,872 x 3,072 and close to 1 GB of buffers; more would fail on ordinary machines)
 	auto aa_fit = [](int scale, int aa) { return std::max(1, std::min(aa, 8 / scale)); };
 	m.set_render_scale(scale * aa_fit(scale, cfg.aa));   // antialiasing: drawn larger, averaged down
 	m.set_edge_aa(cfg.aa == 0);                           // or Low: the edges smoothed
@@ -7006,6 +7437,8 @@ int main(int argc, char **argv)
 	game_ctx.race_replay_enabled = game_part.replay() && link_player == 0;
 	if (!interp) game_ctx.restart_cpu_runtime = [] { rec::reset_run_state(); };
 	game_part.start(game_ctx);   // (before the code is recompiled: an instruction it changes goes in it)
+	// vr-complete: the rankings files are in the save folder of the set, as its NVRAM and its rankings sidecar are.
+	if (!replay_mode && !load_additional_saves(game_part, save_dir)) return 1;
 	const std::string rank_path = *game_part.save_sidecar_name() ? save_dir + "/" + game_part.save_sidecar_name() : std::string();
 	uint32_t rank_saved = game_part.save_sidecar_version();
 	if (!rank_path.empty())
@@ -7126,16 +7559,14 @@ int main(int argc, char **argv)
 	if (!SDL_Init(SDL_INIT_VIDEO)) return fail("Couldn't start the video");
 	if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) fprintf(stderr, "no gamepads: %s\n", SDL_GetError());
 	if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) fprintf(stderr, "no sound: %s\n", SDL_GetError());
-	// the first window: 1366 x 768, or 16:9 within 90% of a smaller screen's usable area
+	// Match the render scale and picture shape, capped to the usable display.
 	int win_w = 1366, win_h = 768;
 	// testing: M1_WINDOW=WxH, the window's size in points (a hidden one as large as a player's screen)
 	const bool fixed_window = getenv("M1_WINDOW") && sscanf(getenv("M1_WINDOW"), "%dx%d", &win_w, &win_h) == 2;
-	{
-		SDL_Rect usable;
-		if (!fixed_window && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
-			const float k = std::min({ 1.0f, usable.w * 0.9f / win_w, usable.h * 0.9f / win_h });
-			win_w = int(win_w * k); win_h = int(win_h * k);
-		}
+	if (!fixed_window) {
+		const auto size = initial_window_size(cfg.scale, ASPECTS[aspect_i], 16.0f / 9.0f, true);
+		win_w = size.x;
+		win_h = size.y;
 	}
 	window_fullscreen fullscreen_state;
 	SDL_Window *win = SDL_CreateWindow(host_window_title(), win_w, win_h,
@@ -7690,14 +8121,14 @@ int main(int argc, char **argv)
 		SDL_SetTextureScaleMode(tex, m.render_scale() > 1 ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
 	};
 	make_texture();
-	// the picture's shape: the chosen one, or the window's (between 4:3 and 32:9)
+	// the picture's shape: the chosen one, or the window's (between 4:3 and 48:9)
 	float shape_now = 4.0f / 3.0f;
 	auto apply_aspect = [&] {
 		float a = ASPECTS[aspect_i];
 		if (a <= 0) {
 			int w = 0, h = 0;
 			SDL_GetWindowSizeInPixels(win, &w, &h);
-			a = h > 0 ? std::clamp(float(w) / float(h), 4.0f / 3.0f, 32.0f / 9.0f) : 16.0f / 9.0f;
+			a = h > 0 ? std::clamp(float(w) / float(h), 4.0f / 3.0f, 48.0f / 9.0f) : 16.0f / 9.0f;
 		}
 		shape_now = a;
 		// (a game's own widescreen mode: its 4:3 picture stretched, not widened)
@@ -7723,6 +8154,7 @@ int main(int argc, char **argv)
 	int glass_w = 0, glass_h = 0, glass_kind = 0;
 	// CRT colours, brightness and gamma (crt_colours.h): the game's picture drawn through them as it goes to the window
 	crt::Colours crt_paint;
+	screen_composite screen_picture;
 	bool crt_on = false;   // (any of them set: the menu says when this renderer can't)
 	auto draw_filter = [&] {
 		SDL_FRect picture;
@@ -7887,7 +8319,8 @@ int main(int argc, char **argv)
 
 	// ---- the menu (Esc, or View on a pad) ----
 	game_menu menu;
-	if (!menu.init(win, ren, find_assets(), game_part.replay_wheel_image()))
+	if (!menu.init(win, ren, find_assets(), game_part.replay_wheel_image(),
+		bitmap_fonts ? game_part.menu_titles() : menu_title_images{}))
 		fprintf(stderr, "menu: couldn't load assets/ui (the game runs without it)\n");
 	menu.set_footer(host_display_app_name() + " " + M1_VERSION + (*M1_DATE ? std::string(" \u00b7 ") + M1_DATE : ""));
 	// a new scale or shape reallocates the picture: draw it again at once when the game is stopped
@@ -8163,9 +8596,10 @@ int main(int argc, char **argv)
 				reset_game(false);   // (kept above, in the style it was)
 			} });
 		for (menu_item &i : game_part.game_menu_items()) p.items.push_back(std::move(i));
-		p.items.push_back({ "Reset game",
-			"Restarts the game, like switching the arcade off and on. Rankings and settings are kept. (F3)",
-			{}, {}, [&] { reset_game(); } });
+		if (game_part.has_reset_game_menu())
+			p.items.push_back({ "Reset game",
+				"Restarts the game, like switching the arcade off and on. Rankings and settings are kept. (F3)",
+				{}, {}, [&] { reset_game(); } });
 		p.items.push_back(back_item());
 		return p;
 	};
@@ -8366,6 +8800,14 @@ int main(int argc, char **argv)
 	bool resume_requested = false;
 	bool prepare_pause_replay = false;
 	bool watch_replay_requested = false;
+	bool quit_race_requested = false;
+	bool restart_race_requested = false;
+	auto restart_race_item = [&] {
+		return menu_item{ "Restart race", "Restart the solo race from the countdown.", {}, {}, [&] {
+			restart_race_requested = true;
+			menu.close();
+		} };
+	};
 	auto solo_race_replay = [&] {
 		return race_replay_active && !link_player && race_session->instant() && game_part.in_active_race();
 	};
@@ -8381,19 +8823,12 @@ int main(int argc, char **argv)
 			} });
 			if (solo_replay)
 				p.items.push_back({ "Back to replay", "Close the menu and return to replay.", {}, {}, [&] { menu.close(); } });
-			p.items.push_back({ "Display", "Picture, quality, screen filter and colours.",
-								{}, {}, [&] { menu.push(display_page()); } });
-			if (solo_replay)
-				p.items.push_back({ "Sound", "The overall, music and effects volumes.", {}, {}, [&] { menu.push(sound_page()); } });
-			p.items.push_back({ "Controls", "Each player's controller, keys and buttons.", {}, {}, [&] { menu.push(controls_page()); } });
-			p.items.push_back(quit_item([&] { running = false; }));
+			if (!solo_replay) p.items.push_back(quit_item([&] { running = false; }));
 			return p;
 		}
 		const bool racing = game_part.in_active_race();
 		const bool solo_race = racing && game_ctx.race_replay_enabled && !link_player;
-		if (menu_plays_attract)
-			p.items.push_back({ "Close menu", "Close the menu and return to attract mode.", {}, {}, [&] { menu.close(); } });
-		else
+		if (!menu_plays_attract)
 			p.items.push_back({ solo_race ? "Resume race" : "Resume", "Back to the live game.", {}, {}, [&] {
 				resume_requested = game_ctx.race_replay_enabled && !link_player;
 				menu.close();
@@ -8408,15 +8843,31 @@ int main(int argc, char **argv)
 				watch_replay_requested = true;
 				menu.close();
 			} });
+		if (racing) {
+			p.items.push_back({ "Settings", "Display, sound and controls.", {}, {}, [&] {
+				menu_page settings{ "Settings", "", {} };
+				settings.items.push_back({ "Display", "Picture, quality, screen filter and colours.",
+					{}, {}, [&] { menu.push(display_page()); } });
+				settings.items.push_back({ "Sound", "The overall, music and effects volumes.", {}, {},
+					[&] { menu.push(sound_page()); } });
+				settings.items.push_back({ "Controls", "Each player's controller, keys and buttons.", {}, {},
+					[&] { menu.push(controls_page()); } });
+				settings.items.push_back(back_item());
+				menu.push(std::move(settings));
+			} });
+			if (solo_race && game_part.supports_quick_restart_race())
+				p.items.push_back(restart_race_item());
+			p.items.push_back({ "Quit race", "End the race and return to attract mode.", {}, {}, [&] {
+				quit_race_requested = true;
+				menu.close();
+			} });
+			return p;
+		}
 		p.items.push_back({ "Display", "Picture, quality, screen filter and colours.",
 							{}, {}, [&] { menu.push(display_page()); } });
 		p.items.push_back({ "Sound", "The overall, music and effects volumes.", {}, {}, [&] { menu.push(sound_page()); } });
-		if (racing) {
-			p.items.push_back({ "Controls", "Each player's controller, keys and buttons.", {}, {}, [&] { menu.push(controls_page()); } });
-			p.items.push_back(quit_item([&] { running = false; }));
-			return p;
-		}
-		p.items.push_back({ "Game", game_part.has_play_style() ? "Play style and reset." : "Reset the game.",
+		p.items.push_back({ "Game", !game_part.has_reset_game_menu() ? "Game settings." :
+							game_part.has_play_style() ? "Play style and reset." : "Reset the game.",
 							{}, {}, [&] { menu.push(game_page()); } });
 		for (menu_item &i : game_part.menu_items()) p.items.push_back(std::move(i));   // (the game's own pages)
 		p.items.push_back({ "Controls", "Each player's controller, keys and buttons.", {}, {}, [&] { menu.push(controls_page()); } });
@@ -8429,7 +8880,8 @@ int main(int argc, char **argv)
 			prepare_pause_replay = pause_into_replay && game_ctx.race_replay_enabled && !link_player && !m.free_cam() &&
 				race_replay_available(game_part);
 			if (prepare_pause_replay && !race_replay_active) return;
-			menu_plays_attract = !paused && !race_replay_active && !link_player && game_part.in_attract_mode();
+			menu_plays_attract = !paused && !race_replay_active &&
+				(!link_player || host_game().name == "vr") && game_part.in_attract_mode();
 			menu.open(main_page(), !menu_plays_attract);
 		}
 	};
@@ -8724,6 +9176,7 @@ int main(int argc, char **argv)
 		race_session->change_speed(delta, SDL_GetTicksNS());
 	};
 	auto change_replay_direction = [&](int direction) {
+		if (!race_session->paused() && race_session->clock().direction() == direction) return;
 		const auto error = race_session->set_direction(direction, SDL_GetTicksNS());
 		if (!error.empty()) menu.toast("Replay seek failed: " + error);
 		show_frame = true;
@@ -8733,15 +9186,19 @@ int main(int argc, char **argv)
 			menu.toast("Replay seek failed: " + error);
 		show_frame = true;
 	};
-	auto step_race_replay = [&] {
-		if (const auto error = race_session->step(SDL_GetTicksNS()); !error.empty())
+	auto step_race_replay = [&](int direction) {
+		if (const auto error = race_session->step(direction, SDL_GetTicksNS()); !error.empty())
 			menu.toast("Replay seek failed: " + error);
 		show_frame = true;
 	};
 	auto forward_race_replay = [&] {
-		if (race_session->paused() && race_replay_player->target() < race_replay_player->length())
-			step_race_replay();
+		if (race_session->frame_stepping())
+			step_race_replay(1);
 		else change_replay_direction(1);
+	};
+	auto rewind_race_replay = [&] {
+		if (race_session->frame_stepping()) step_race_replay(-1);
+		else change_replay_direction(-1);
 	};
 	auto change_race_replay_camera = [&](replay_session::camera_action action) {
 		if (const auto error = race_session->change_camera(action); !error.empty()) menu.toast(error);
@@ -8815,6 +9272,7 @@ int main(int argc, char **argv)
 	};
 	auto apply_frame_inputs = [&] {
 		game_part.before_frame();
+		if (menu_plays_attract) suppress_game_inputs(m);
 		if (!hud_benchmark && recording) {
 			if (record.frames.size() < input_replay::MAX_FRAMES) record.frames.push_back(input_replay::capture(m));
 			else { save_recording("frame limit reached"); recording = false; }
@@ -9157,6 +9615,13 @@ int main(int argc, char **argv)
 				if (audio) { if (what[0] == 's') SDL_PauseAudioStreamDevice(audio.get()); else SDL_ResumeAudioStreamDevice(audio.get()); }
 				continue;
 			}
+			if (!strcmp(what, "status")) {
+				gt.wait();
+				const auto status = game_part.local_status(m);
+				fprintf(stderr, "single cabinet: status phase=%02x frame=%llu menu=%d paused=%d replay=%d\n",
+					status.phase, (unsigned long long)m.frame_number(), menu.is_open(), paused, race_replay_active);
+				continue;
+			}
 			SDL_Event t{};
 			if (!strcmp(what, "reset")) t.type = SDL_EVENT_RENDER_DEVICE_RESET;
 			else if (!strcmp(what, "targets")) t.type = SDL_EVENT_RENDER_TARGETS_RESET;
@@ -9251,7 +9716,7 @@ int main(int argc, char **argv)
 					case replay_control_action::restart: restart_race_replay(); continue;
 					case replay_control_action::slower: change_replay_speed(-1); continue;
 					case replay_control_action::faster: change_replay_speed(1); continue;
-					case replay_control_action::rewind: change_replay_direction(-1); continue;
+					case replay_control_action::rewind: rewind_race_replay(); continue;
 					case replay_control_action::forward_direction: change_replay_direction(1); continue;
 					case replay_control_action::forward:
 						forward_race_replay();
@@ -9269,6 +9734,7 @@ int main(int argc, char **argv)
 			if (e.type == SDL_EVENT_QUIT) running = false;
 			else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) { fprintf(stderr, "clock: back in the foreground, restarted\n"); resume_clock(true); }
 			else if (e.type == SDL_EVENT_RENDER_TARGETS_RESET || e.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+				screen_picture.release();
 				// Direct3D lost what render targets held (a device reset: every texture). The GPU's
 				// parts are made again whatever is on show (their old textures can't be used), and
 				// after a device reset the picture's texture and the screen filter's glass too; the
@@ -9355,7 +9821,7 @@ int main(int argc, char **argv)
 					 replay_key == replay_control_action::faster || replay_key == replay_control_action::slower))
 					continue;
 				else if (replay_key == replay_control_action::rewind || replay_key == replay_control_action::forward) {
-					if (replay_key == replay_control_action::rewind) change_replay_direction(-1);
+					if (replay_key == replay_control_action::rewind) rewind_race_replay();
 					else forward_race_replay();
 				}
 				else if (replay_key == replay_control_action::faster || replay_key == replay_control_action::slower)
@@ -9386,6 +9852,8 @@ int main(int argc, char **argv)
 				}
 				else if (e.key.scancode == SDL_SCANCODE_P) {
 					gt.wait();
+					if (host_game().name == "vr" && !paused && !race_replay_active &&
+						game_part.in_attract_mode()) continue;
 					if (menu.ready() && game_ctx.race_replay_enabled && !link_player && game_part.in_active_race()) {
 						open_menu(false);
 					} else if (!paused && game_ctx.race_replay_enabled && !link_player && !m.free_cam() &&
@@ -9446,8 +9914,22 @@ int main(int argc, char **argv)
 				if (save_settings()) cfg_dirty = false;   // (else tried again at the next close, and at quit)
 			}
 			// the game's settings it reads as it starts: a restart if one is different
-			if (const auto r = game_part.menu_closed(); r != game_host::restart::none || shape_restart)
+			const auto r = game_part.menu_closed();
+			const bool quit_race = quit_race_requested;
+			if (quit_race) {
+				quit_race_requested = false;
+				stop_race_replay();
+			}
+			if (r != game_host::restart::none || shape_restart || quit_race)
 				reset_game(true, r == game_host::restart::game_and_code);
+			if (quit_race) {
+				sync.reset();
+				frame_clock = double(game_run);
+				if (audio) {
+					SDL_ClearAudioStream(audio.get());
+					SDL_ResumeAudioStreamDevice(audio.get());
+				}
+			}
 			pstate[0] = pstate[1] = pad_state{};   // the button that closed it isn't a move
 			pstate[0].back_was = pstate[1].back_was = true;
 			pstate[0].back_combo = pstate[1].back_combo = true;
@@ -9468,6 +9950,13 @@ int main(int argc, char **argv)
 			paused = false;
 			sync.reset();
 			frame_clock = double(game_run);
+			if (audio) SDL_ResumeAudioStreamDevice(audio.get());
+		}
+		if (restart_race_requested) {
+			restart_race_requested = false;
+			stop_race_replay();
+			paused = false;
+			restart_solo_race(false);
 			if (audio) SDL_ResumeAudioStreamDevice(audio.get());
 		}
 		if (watch_replay_requested) {
@@ -9644,7 +10133,8 @@ int main(int argc, char **argv)
 		}
 		if (paused || (menu.is_open() && !menu_plays_attract)) { restart_clock(); picture_budget = 1; }
 		if (wake_clock.update()) {
-			fprintf(stderr, "clock: sleep-inclusive clock detected a gap; restarting playback\n");
+			if (audio_debug_enabled())
+				fprintf(stderr, "clock: sleep-inclusive clock detected a gap; restarting playback\n");
 			resume_clock(true);
 		} else if (sound_recovery.update(audio, spec, hidden ? 0 : cfg.volume / 100.0f,
 			(!paused || race_replay_active) && !menu.is_open() &&
@@ -9755,6 +10245,7 @@ int main(int argc, char **argv)
 				if (q < frame_bytes * 3 / 2) low = int(std::ceil(QUEUED - double(q) / frame_bytes));
 			}
 			frame_clock += dt * rate;
+			m.set_attract_menu_open(menu.is_open() && menu_plays_attract);
 			m.set_parts_mode(on_gpu());
 #ifdef __ANDROID__
 			const bool arcade_parts = !m.smooth() &&
@@ -10115,20 +10606,6 @@ int main(int argc, char **argv)
 			if (show_frame) still_dirty = false;
 		}
 		if (recorder.active()) show_frame = true;
-		display_trace.log("clear begin", win);
-		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-		SDL_RenderClear(ren);
-		display_trace.log("clear returned; picture/filter draw begin", win);
-		// A game can suppress a transition without hiding the host menu.
-		if (!(hide_early >= 0 ? hide_early != 0 : game_part.hide_frame()) &&
-			!crt_paint.draw(ren, show_target ? (aa_now() > 1 && gc.resolved() ? gc.resolved() : gc.target()) : tex,
-				nullptr, cfg.crt_colours, cfg.brightness, cfg.gamma)) {
-			fprintf(stderr, "CRT colours: picture draw failed: %s\n", SDL_GetError());
-			return 1;
-		}
-		crt_on = cfg.crt_colours || cfg.brightness != 100 || cfg.gamma != 100;
-		draw_filter();
-		display_trace.log("picture/filter draw returned; menu render begin", win);
 		bool status_ready = true;
 		if (!menu.ready()) menu.clear_replay_inputs();
 		else if (race_replay_active) {
@@ -10154,12 +10631,46 @@ int main(int argc, char **argv)
 			fprintf(stderr, "replay: session status notice unavailable\n");
 			return 1;
 		}
+		menu.set_picture_aspect(shape_now);
 		SDL_FRect replay_viewport{};
-		if (race_replay_active && !SDL_GetRenderLogicalPresentationRect(ren, &replay_viewport)) {
-			fprintf(stderr, "replay: could not get the game picture bounds: %s\n", SDL_GetError());
+		const bool menu_pass = menu.ready() && menu.is_open();
+		const bool fps_pass = menu.ready() && menu.fps_visible();
+		if ((race_replay_active || menu_pass || fps_pass) && !SDL_GetRenderLogicalPresentationRect(ren, &replay_viewport)) {
+			fprintf(stderr, "overlay: could not get the game picture bounds: %s\n", SDL_GetError());
 			return 1;
 		}
-		menu.render(race_replay_active ? &replay_viewport : nullptr);
+		const bool replay_hud_pass = race_replay_active && menu.ready() && !menu.is_open() && menu.replay_inputs_enabled();
+		const bool effects_pass = replay_hud_pass || fps_pass || (menu.ready() && menu.toast_visible());
+		crt_on = cfg.crt_colours || cfg.brightness != 100 || cfg.gamma != 100;
+		const bool composite_replay = (effects_pass || menu_pass) && crt_on;
+		display_trace.log("clear begin", win);
+		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+		SDL_RenderClear(ren);
+		display_trace.log("clear returned; picture/filter draw begin", win);
+		if (composite_replay && !screen_picture.begin(ren)) {
+			fprintf(stderr, "replay: could not begin picture composition: %s\n", SDL_GetError());
+			return 1;
+		}
+		// A game can suppress a transition without hiding the host menu.
+		SDL_Texture *picture = show_target ? (aa_now() > 1 && gc.resolved() ? gc.resolved() : gc.target()) : tex;
+		if (!(hide_early >= 0 ? hide_early != 0 : game_part.hide_frame()) &&
+			!(composite_replay ? SDL_RenderTexture(ren, picture, nullptr, nullptr) :
+				crt_paint.draw(ren, picture, nullptr, cfg.crt_colours, cfg.brightness, cfg.gamma))) {
+			fprintf(stderr, "CRT colours: picture draw failed: %s\n", SDL_GetError());
+			return 1;
+		}
+		if (effects_pass) menu.render(race_replay_active ? &replay_viewport : nullptr, game_menu::render_layer::effects);
+		else if (menu_pass) menu.render(race_replay_active ? &replay_viewport : nullptr);
+		if (composite_replay && !screen_picture.finish(ren, replay_viewport, crt_paint,
+			cfg.crt_colours, cfg.brightness, cfg.gamma)) {
+			fprintf(stderr, "replay: could not finish picture composition: %s\n", SDL_GetError());
+			return 1;
+		}
+		draw_filter();
+		display_trace.log("picture/filter draw returned; menu render begin", win);
+		if (!menu_pass)
+			menu.render(race_replay_active ? &replay_viewport : nullptr,
+				effects_pass ? game_menu::render_layer::other : game_menu::render_layer::all);
 		display_trace.log("menu render returned", win);
 		for (uint64_t i = 0; i < record_frames_due && recorder.active(); i++) {
 			if (!recorder.write_frame(ren)) {
@@ -10318,6 +10829,8 @@ int main(int argc, char **argv)
 					saved_hash = h;
 				}
 				save_rank_names(false);
+				for (const auto &extra : game_part.additional_saves())
+					saver.put(save_dir + "/" + extra.name, extra.data.data(), extra.data.size());
 			}
 		}
 		if (++perf.frames == 120) {
@@ -10384,6 +10897,7 @@ int main(int argc, char **argv)
 	m.set_gpu3d(nullptr);
 	g3.reset();                          // (its device goes before SDL does)
 	crt_paint.release();
+	screen_picture.release();
 	if (gpu_check) fprintf(stderr, "gpu check: %d pictures put together on the GPU checked, %d differ\n", gpu_checked, gpu_differ);
 	gc.release();                          // (its textures go before the renderer)
 	save_recording("quit");
@@ -10399,11 +10913,17 @@ int main(int argc, char **argv)
 	if (m.nvram_extra_used()) save_blob(save_dir + "/" + NVRAM_EXTRA_FILE, m.nvram_extra().data(), m.nvram_extra().size());
 	save_blob(ee_path, m.eeprom(), model1::EEPROM_SIZE);
 	save_rank_names(true);
+	bool extra_saves_ok = true;
+	for (const auto &extra : game_part.additional_saves())
+		if (!save_blob(save_dir + "/" + extra.name, extra.data.data(), extra.data.size())) {
+			fprintf(stderr, "couldn't save %s/%s\n", save_dir.c_str(), extra.name.c_str());
+			extra_saves_ok = false;
+		}
 	if (cfg_dirty) {
 		cfg.scale = m.render_scale() / aa_now();
 		cfg.aspect = aspect_i;
 		save_settings();
 	}
 	SDL_Quit();
-	return record_failed ? 1 : 0;
+	return record_failed || !extra_saves_ok ? 1 : 0;
 }

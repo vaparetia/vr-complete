@@ -2,8 +2,11 @@
 #include "../../../src/games/vr/profile.h"
 #include "../../../src/games/vr/controls.h"
 #include "../../../src/games/vr/gameplay.h"
+#include "../../../src/games/vr/autopilot.h"
 #include "../../../src/games/vr/romset.h"
 #include "../../../src/games/vr/link.h"
+#include "../../../src/games/vr/replay.h"
+#include "../../../src/games/vr/rankings.h"
 #include "../../../src/host/race_replay.h"
 #include "../../../src/games/script.h"
 #include "../../../src/host/regions.h"
@@ -69,6 +72,93 @@ struct model1_video_test
 		machine.m_listctl[1] = 0x1f;
 		machine.m_list_replay_camera_target[0] = 0;
 		machine.m_list_replay_camera_rigs[0] = {game::replay_camera_rig{0x400d00, {}}};
+	}
+
+	static void replay_reset_retention(const char *dir, bool grand_prix = false)
+	{
+		model1 machine(load_regions(dir, game::vr::ID));
+		machine.set_drawing(false);
+		auto host = make_game_host();
+		bool pc_mode = true;
+		host_context context{.machine = machine, .pc_mode = pc_mode};
+		context.race_replay_enabled = true;
+		context.race_replay_verify_simulation = grand_prix;
+		context.settings_changed = [] {};
+		host->start(context);
+		const auto boot = [&] {
+			for (int attempt = 0; attempt < 3; ++attempt) {
+				machine.reset();
+				machine.forget_camera();
+				for (int i = 0; i < 900 && !machine.past_boot(); ++i) machine.run_frame();
+				assert(machine.past_boot());
+				if (!host->booted()) return;
+			}
+			assert(false && "VR settings did not settle after boot");
+		};
+		boot();
+		if (grand_prix) {
+			assert(game::vr::set_machine_setting(machine, game::vr::machine_setting::race_type, 1));
+			boot();
+			assert(machine.link_single_racer());
+		}
+		auto &source = *host->replay();
+		machine.work_ram()[0x1138] = 0x12;
+		ready_replay_scene(machine);
+		source.begin_race_record_frame();
+		if (grand_prix) machine.replay_link_observer(machine.frame_number(), *machine.link());
+		++machine.m_frame;
+		host->after_frame();
+		assert(source.race_recording(false) && source.race_recording(false)->frames.size() == 1);
+		machine.work_ram()[0x1138] = 0x1a;
+		source.begin_race_record_frame();
+		if (grand_prix) machine.replay_link_observer(machine.frame_number(), *machine.link());
+		machine.m_logic[1].slots.emplace_back().polys.push_back(0x100ede);
+		++machine.m_frame;
+		host->after_frame();
+		const auto completed = source.race_recording(true);
+		assert(completed && completed->frames.size() == 1 && source.replay_available());
+		if (grand_prix) {
+			model1 restored(load_regions(dir, game::vr::ID));
+			restored.set_drawing(false);
+			restored.reset();
+			assert(source.restore_race_recording(restored));
+			assert(restored.link_single_racer() &&
+				restored.link()->snapshot() == machine.link()->snapshot());
+		}
+
+		const int old_color = game::vr::machine_setting_value(machine, game::vr::machine_setting::car_color);
+		auto items = host->game_menu_items();
+		const auto color = std::find_if(items.begin(), items.end(),
+			[](const menu_item &item) { return item.label == "Car color"; });
+		assert(color != items.end() && old_color >= 0);
+		color->change(1);
+		assert(host->menu_closed() == game_host::restart::game);
+		boot();
+		assert(game::vr::machine_setting_value(machine, game::vr::machine_setting::car_color) == (old_color + 1) % 8);
+		assert(source.race_recording(true) == completed && source.replay_available());
+		boot();
+		assert(source.race_recording(true) == completed && source.replay_available());
+		auto regions = load_regions(dir, game::vr::ID);
+		regions.replay_presentation = true;
+		model1 viewer(std::move(regions));
+		viewer.set_drawing(false);
+		viewer.run_cpu = [](int) { assert(false && "scene replay must not run the CPU"); };
+		race_replay::race_player player(viewer, source.race_recording(true), race_replay::race_player::mode::scenes);
+		assert(player.start(0).empty() && player.step().empty());
+		assert(player.position() == 1);
+
+		machine.work_ram()[0x1138] = 0x12;
+		ready_replay_scene(machine);
+		source.begin_race_record_frame();
+		assert(!source.race_recording(true) && source.race_recording(false) != completed);
+		if (grand_prix) machine.replay_link_observer(machine.frame_number(), *machine.link());
+		++machine.m_frame;
+		host->after_frame();
+		assert(source.race_recording(false));
+		boot();
+		assert(!source.race_recording(false) && !source.race_recording(true));
+		printf("VR %s replay retention: settings restart and manual reset preserve completed races; next race replaces them\n",
+			grand_prix ? "Grand Prix" : "Normal");
 	}
 
 	static void replay_filter_sync()
@@ -1142,6 +1232,64 @@ static void replay_playback_timing()
 	puts("VR replay timing: normal/half speed, delayed loops, pause/resume and refresh pacing passed");
 }
 
+static void replay_unchanged_controls()
+{
+	constexpr double hz = 16000000.0 / (656.0 * 424.0);
+	for (int direction : {-1, 1}) {
+		for (int limit : {-1, 1}) {
+			race_replay::playback_clock reference(hz), controlled(hz);
+			for (auto *clock : {&reference, &controlled}) {
+				clock->start(1000000000);
+				clock->set_direction(direction, 1000000000);
+				clock->change_speed(limit * 2, 1000000000);
+			}
+			int reference_frames = 0, controlled_frames = 0;
+			for (int i = 1; i <= 180; ++i) {
+				const uint64_t now = 1000000000ull + uint64_t(i) * 16666667;
+				if (i % 3 == 0) {
+					controlled.set_direction(direction, now - 8000000);
+					controlled.change_speed(limit, now - 7000000);
+				}
+				reference.update(now, false, 60);
+				controlled.update(now, false, 60);
+				assert(reference.defer_picture() == controlled.defer_picture());
+				while (reference.due()) { reference.advance(); ++reference_frames; }
+				while (controlled.due()) { controlled.advance(); ++controlled_frames; }
+				assert(reference_frames == controlled_frames);
+				assert(std::fabs(reference.presentation_offset() - controlled.presentation_offset()) < 1e-12);
+			}
+		}
+	}
+	model1::regions regions;
+	regions.title = game::vr::ID;
+	model1 machine(std::move(regions));
+	auto recording = std::make_shared<race_replay::race_recording>();
+	recording->frames.resize(2);
+	recording->frames[0].simulation = std::make_unique<race_replay::replay_simulation_frame>();
+	race_replay::race_player player(machine, recording, [] { return std::string(); });
+	assert(player.start(0).empty());
+	race_replay::playback_clock clock(60);
+	clock.start(0);
+	clock.update(5000000, false);
+	bool paused = true;
+	assert(race_replay::set_direction(player, clock, paused, 1, 6000000).empty());
+	assert(!paused && clock.fraction() == 0);
+	clock.update(11000000, false);
+	assert(race_replay::step_forward(player, clock, 12000000).empty());
+	assert(player.target() == 1 && clock.fraction() == 0);
+	clock.update(17000000, false);
+	assert(race_replay::restart(player, clock, paused, 18000000).empty());
+	assert(!paused && player.target() == 0 && clock.fraction() == 0);
+	assert(race_replay::set_direction(player, clock, paused, -1, 18000000).empty());
+	assert(paused);
+	assert(player.seek(player.length()).empty());
+	clock.set_direction(1, 18000000);
+	clock.update(23000000, false);
+	assert(race_replay::toggle_pause(player, clock, paused, 24000000).empty());
+	assert(!paused && player.target() == 0 && clock.fraction() == 0);
+	puts("VR replay timing: unchanged direction and speed preserve playback pacing");
+}
+
 static void replay_audio_capture_and_gate()
 {
 	constexpr uint64_t now = 1000000000;
@@ -1886,8 +2034,11 @@ static void race_replay_with_roms(const char *dir, bool native, bool camera_pict
 			scene_clock.set_direction(-1, 0);
 			assert(race_replay::step_forward(scenes, scene_clock, 0).empty());
 			assert(scene_paused && scenes.position() == 901 && scene_clock.direction() == 1 && !scene_clock.due());
+			assert(race_replay::step_backward(scenes, replay, scene_clock, 0).empty());
+			assert(scene_paused && scenes.position() == 900 && scene_clock.direction() == -1 && !scene_clock.due());
 			assert(race_replay::restart(scenes, scene_clock, scene_paused, 0).empty());
 			assert(!scene_paused && scenes.position() == 0 && scene_clock.direction() == 1 && scene_clock.speed() == speed);
+			assert(race_replay::step_backward(scenes, replay, scene_clock, 0).empty() && scenes.position() == 0);
 			assert(scenes.seek(scenes.length()).empty());
 			assert(race_replay::step_forward(scenes, scene_clock, 0).empty() && scenes.position() == scenes.length());
 			assert(scenes.seek(900).empty());
@@ -2420,6 +2571,8 @@ static void race_replay_with_roms(const char *dir, bool native, bool camera_pict
 					assert(paused && boundary.position() == 302 && boundary.target() == 302);
 					assert(!clock.due() && clock.fraction() == 0 && clock.direction() == -1);
 					assert(replay.replay_camera_override()->owner == camera.owner);
+					assert(race_replay::step_backward(boundary, replay, clock, 2000000000).empty());
+					assert(boundary.position() == 302 && !clock.due());
 					if (smooth) replay.render_smooth(double(replay.frame_number()) - 1, false);
 					assert(replay.replay_camera_available());
 					assert(game::vr::replay_target_label(replay).find("unavailable") == std::string::npos);
@@ -3042,6 +3195,7 @@ static void replay_session_checks(model1 &live, replay_support &source, bool sim
 	assert(!session->update(0, 0).empty());
 	assert(session->start(true, true, 0, false, true).empty());
 	assert(session->instant() && session->paused());
+	assert(!session->frame_stepping());
 	assert(session->player()->position() == length);
 	assert(session->start(false, true, 0, false, true) == "replay is already active");
 	session->machine()->run_cpu = [](int) { assert(false && "replay session must not run the CPU"); };
@@ -3060,9 +3214,14 @@ static void replay_session_checks(model1 &live, replay_support &source, bool sim
 	assert(session->machine()->set_replay_camera(camera));
 	assert(session->input_indicators(analog));
 	assert(!live.replay_sound_observer);
+	assert(session->set_direction(1, 0).empty());
+	assert(session->paused() && !session->frame_stepping());
 	assert(session->set_direction(-1, 0).empty());
 	assert(session->update(100000000, 0).empty());
-	assert(session->player()->position() < length);
+	assert(!session->paused() && session->player()->position() + 1 < length);
+	const auto unchanged_reverse = session->clock().presentation_offset();
+	assert(session->set_direction(-1, 105000000).empty());
+	assert(session->clock().presentation_offset() == unchanged_reverse);
 	const auto reverse_position = session->player()->position();
 	const auto reverse_offset = session->clock().presentation_offset();
 	assert(session->update(5000000000, 0, true, true).empty());
@@ -3076,6 +3235,9 @@ static void replay_session_checks(model1 &live, replay_support &source, bool sim
 	assert(!session->paused() && session->player()->position() == 0);
 	assert(session->clock().speed() == 0.5);
 	assert(session->update(5200000000, 0).empty());
+	const auto unchanged_forward = session->clock().presentation_offset();
+	assert(session->set_direction(1, 5205000000).empty());
+	assert(session->clock().presentation_offset() == unchanged_forward);
 	const auto forward_position = session->player()->position();
 	const auto forward_offset = session->clock().presentation_offset();
 	assert(session->update(25000000000, 0, true, true).empty());
@@ -3085,13 +3247,92 @@ static void replay_session_checks(model1 &live, replay_support &source, bool sim
 	assert(session->player()->position() > forward_position);
 	assert(session->restart(25100000000).empty());
 	session->pause(25100000000);
-	assert(session->step(25100000000).empty());
+	assert(session->step(1, 25100000000).empty());
+	assert(session->paused() && session->player()->position() == 1);
+	assert(session->step(-1, 25100000000).empty());
+	assert(session->paused() && session->player()->position() == 0);
+	assert(session->step(1, 25100000000).empty());
 	assert(session->paused() && session->player()->position() == 1);
 	assert(session->update(30000000000, 0, true, true).empty());
 	assert(session->paused() && session->player()->position() == 1);
 	assert(session->toggle_pause(30000000000).empty());
 	assert(session->update(1000100000000ull, 0).empty());
 	assert(session->paused() && session->player()->position() == length);
+	assert(!session->frame_stepping());
+	assert(session->update(1010100000000ull, 0).empty());
+	assert(session->set_direction(1, 1010100000000ull).empty());
+	assert(session->paused() && !session->frame_stepping() && session->player()->position() == length);
+	assert(session->set_direction(-1, 1010100000000ull).empty());
+	assert(!session->paused());
+	assert(session->update(1010200000000ull, 0).empty());
+	assert(session->player()->position() + 1 < length);
+	assert(session->update(2010200000000ull, 0).empty());
+	assert(session->paused() && !session->frame_stepping() && session->player()->position() == 0);
+	assert(session->update(2020200000000ull, 0).empty());
+	assert(session->set_direction(-1, 2020200000000ull).empty());
+	assert(session->paused() && !session->frame_stepping() && session->player()->position() == 0);
+	assert(session->set_direction(1, 2020200000000ull).empty());
+	assert(session->update(2020300000000ull, 0).empty());
+	assert(!session->paused() && session->player()->position() > 1 && session->player()->position() < length);
+	session->pause(2020300000000ull);
+	assert(session->frame_stepping());
+	const auto paused_position = session->player()->position();
+	assert(session->step(-1, 2020300000000ull).empty());
+	assert(session->frame_stepping() && session->player()->position() == paused_position - 1);
+	{
+		const size_t hole = length / 2;
+		auto altered = std::make_shared<race_replay::race_recording>();
+		altered->initial_scene = recording->initial_scene;
+		altered->frames.resize(length);
+		for (size_t i = 0; i < length; ++i) {
+			altered->frames[i].number = recording->frames[i].number;
+			altered->frames[i].ram_hash = recording->frames[i].ram_hash;
+			altered->frames[i].scene = recording->frames[i].scene;
+		}
+		race_replay::race_player scratch(*session->machine(), recording, race_replay::race_player::mode::scenes);
+		assert(scratch.start(hole + 1).empty());
+		const auto targets = session->machine()->replay_camera_targets();
+		assert(!targets.empty());
+		const auto owner = targets.back();
+		model1_video_test::remove_replay_rigs(*session->machine(), owner);
+		size_t allocated = 0;
+		assert(session->machine()->capture_render_scene(altered->frames[hole].scene, allocated).empty());
+		struct boundary_source final : replay_support {
+			std::shared_ptr<const race_replay::race_recording> data;
+			std::string error;
+			bool replay_available() const override { return true; }
+			bool instant_replay_available() const override { return true; }
+			bool replay_enabled() const override { return true; }
+			std::unique_ptr<replay_session> create_replay_session(model1 &machine) override
+				{ return game::vr::make_replay_session(machine, *this); }
+			void begin_race_record_frame() override {}
+			std::shared_ptr<const race_replay::race_recording> race_recording(bool) const override { return data; }
+			void freeze_race_recording() override {}
+			void resume_race_recording() override {}
+			bool restore_race_recording(model1 &) const override { return false; }
+			const std::string &race_recording_error() const override { return error; }
+		} boundary;
+		boundary.data = altered;
+		auto held = boundary.create_replay_session(live);
+		assert(held->start(true, true, 0, false, true).empty());
+		auto selected = *held->machine()->replay_camera_override();
+		selected.owner = owner;
+		assert(held->machine()->set_replay_camera(selected));
+		assert(held->set_direction(-1, 0).empty());
+		assert(held->update(10000000000ull, 0).empty());
+		assert(held->paused() && !held->frame_stepping() && held->player()->position() == hole + 2);
+		assert(held->set_direction(1, 10000000000ull).empty());
+		assert(held->update(10100000000ull, 0).empty());
+		assert(!held->paused() && held->player()->position() > hole + 3);
+		assert(held->set_direction(-1, 10100000000ull).empty());
+		assert(held->update(10300000000ull, 0).empty());
+		assert(held->paused() && !held->frame_stepping() && held->player()->position() == hole + 2);
+		selected.owner = 0;
+		assert(held->machine()->set_replay_camera(selected));
+		assert(held->set_direction(-1, 10300000000ull).empty());
+		assert(held->update(110300000000ull, 0).empty());
+		assert(held->paused() && !held->frame_stepping() && held->player()->position() == 0);
+	}
 	session->stop();
 	assert(!session->machine() && !session->player());
 	assert(bool(live.replay_sound_observer) == simulation);
@@ -3122,7 +3363,8 @@ static void race_menu_policy(const char *dir)
 	puts("VR race menu policy: countdown and race phases only");
 }
 
-static void race_restart_with_roms(const char *dir, bool native, bool camera_pictures, bool simulation = true)
+static void race_restart_with_roms(const char *dir, bool native, bool camera_pictures, bool simulation = true,
+	bool session_only = false)
 {
 	model1 machine(load_regions(dir, game::vr::ID));
 	rec::context runtime;
@@ -3175,6 +3417,7 @@ static void race_restart_with_roms(const char *dir, bool native, bool camera_pic
 			assert(recording && !recording->frames.empty());
 			if (!restarts) {
 				replay_session_checks(machine, *host->replay(), simulation);
+				if (session_only) return;
 				if (!simulation) {
 					assert(!recording->restore && recording->checkpoints.empty());
 					for (const auto &recorded : recording->frames) assert(!recorded.simulation);
@@ -3261,7 +3504,7 @@ static void race_restart_with_roms(const char *dir, bool native, bool camera_pic
 			puts("VR host scene-only recording: playback, integrity and resume passed");
 			return;
 		}
-		if (!restarts && phase == 0x14 && racing == 30) {
+		if (!session_only && !restarts && phase == 0x14 && racing == 30) {
 			const auto recording = host->replay()->race_recording(false);
 			assert(recording && !recording->frames.empty());
 			frozen_frames = recording->frames.size();
@@ -3325,7 +3568,7 @@ static void race_restart_with_roms(const char *dir, bool native, bool camera_pic
 			host->replay()->freeze_race_recording();
 			host->replay()->resume_race_recording();
 			assert(input_replay::ram_hash(machine) == hash && machine.frame_number() == frame_number);
-		} else if (!restarts && phase == 0x14 && racing == 31) {
+		} else if (!session_only && !restarts && phase == 0x14 && racing == 31) {
 			const auto recording = host->replay()->race_recording(false);
 			assert(frozen_frames && recording && recording->frames.size() == frozen_frames + 1);
 		}
@@ -3853,14 +4096,762 @@ static void replay_lights_with_pack(const char *pack, const char *pictures)
 		"followed car's lights\n", matched, race.size(), followed);
 }
 
+static void solo_race_type()
+{
+	model1::regions regions;
+	regions.title = game::vr::ID;
+	regions.maincpu.resize(0x1000000);
+	model1 machine(std::move(regions));
+	machine.eeprom()[0] = 0x53; machine.eeprom()[1] = 0x45;
+	machine.eeprom()[2] = 0x47; machine.eeprom()[3] = 0x41;
+	bool pc_mode = true;
+	int changes = 0;
+	host_context context{.machine = machine, .pc_mode = pc_mode};
+	context.settings_changed = [&] { ++changes; };
+	auto host = make_game_host();
+	host->start(context);
+	menu_page cheats;
+	context.push_page = [&](menu_page page) { cheats = std::move(page); };
+	context.back_item = [] { return menu_item{"Back"}; };
+	auto menu = host->menu_items_after_controls();
+	const auto cheat_menu = std::find_if(menu.begin(), menu.end(),
+		[](const menu_item &item) { return item.label == "Cheats"; });
+	assert(cheat_menu != menu.end());
+	cheat_menu->activate();
+	auto &pass_through = cheats.items.front();
+	auto &extend_time = cheats.items[1];
+	assert(pass_through.value() == "Off");
+	assert(extend_time.value() == "Off");
+	pass_through.change(1);
+	assert(pass_through.value() == "On");
+	extend_time.change(1);
+	assert(extend_time.value() == "On");
+	{
+		model1::regions second_regions;
+		second_regions.title = game::vr::ID;
+		model1 second(std::move(second_regions));
+		auto split_screen = host->make_local_link(machine, &second, nullptr);
+		assert(split_screen);
+		assert(!game::vr::single_player_cheats_available(machine));
+		assert(!game::vr::single_player_cheats_available(second));
+		for (model1 *player : {&machine, &second}) {
+			auto callbacks = game::vr::create_gameplay(*player);
+			callbacks.state->cheats = game::vr::PASS_THROUGH_RIVALS;
+			player->write32(0x501320, 0x400d00);
+			player->write32(0x400d00, 0x80000000);
+			player->write32(0x400f80, 0x80000000);
+			player->cpu().set_reg(19, 0x400d00);
+			player->cpu().set_reg(22, 0x400f80);
+			assert(callbacks.copro_result(0xfeb5db, 0x80000000) == 0x80000000);
+		}
+		assert(pass_through.value() == "Unavailable in multiplayer");
+		assert(extend_time.value() == "Unavailable in multiplayer");
+		pass_through.change(1);
+		extend_time.change(1);
+		assert(machine.cheats() == (game::vr::PASS_THROUGH_RIVALS | game::vr::EXTEND_TIME));
+	}
+	assert(pass_through.value() == "On");
+	assert(extend_time.value() == "On");
+	pass_through.change(1);
+	extend_time.change(1);
+	assert(pass_through.value() == "Off");
+	assert(extend_time.value() == "Off");
+	// vr-complete: the Game page has more items (the course, the direction, the cars, the time trial ...), so these checks
+	// look for the arcade's items by name, not by place
+	const auto has = [](const std::vector<menu_item> &items, const char *label) {
+		return std::any_of(items.begin(), items.end(), [label](const menu_item &item) { return item.label == label; });
+	};
+	const auto select = [&](int direction) {
+		auto items = host->game_menu_items();
+		assert(has(items, "Language") && has(items, "Difficulty"));
+		const auto race = std::find_if(items.begin(), items.end(),
+			[](const menu_item &item) { return item.label == "Race type"; });
+		assert(race != items.end());
+		race->change(direction);
+		assert(race->value() == (direction ? "Grand Prix" : "Normal"));
+		assert(host->menu_closed() == (direction ? game_host::restart::game : game_host::restart::none));
+	};
+	select(0);
+	assert(!machine.link());
+	select(-1);
+	assert(changes == 1 && machine.eeprom()[12] == 1 && machine.link_single_racer());
+	assert(pass_through.value() == "Off");
+	pass_through.change(1);
+	assert(pass_through.value() == "On");
+	pass_through.change(1);
+	extend_time.change(1);
+	assert(extend_time.value() == "On");
+	extend_time.change(1);
+	auto *board = machine.link();
+	board->write(1, 1);
+	board->write(4, 1);
+	board->write(0x10, 0x42);
+	board->set_cn(1);
+	machine.run_cpu = [](int) {};
+	machine.set_drawing(false);
+	machine.run_frame();
+	assert(board->ticks() == 1 && board->read(3) == 1 && board->read(0x1d4) == 0x42);
+	model1::simulation_state snapshot;
+	assert(machine.save_simulation_state(snapshot, true) && snapshot.link_single_racer);
+	machine.enable_link({}, false);
+	assert(!machine.load_simulation_state(snapshot, true));
+	machine.enable_link({}, false, true);
+	assert(machine.load_simulation_state(snapshot, true));
+
+	for (int role : {1, 2, 3}) {
+		context.link_player = role;
+		machine.enable_link({}, true);
+		board = machine.link();
+		host->booted();
+		assert(machine.link() == board && !machine.link_single_racer() && machine.eeprom()[12] == role);
+		auto items = host->shared_game_menu_items();
+		assert(has(items, "Language") && has(items, "Course select") && !has(items, "Difficulty"));
+		assert(std::count_if(items.begin(), items.end(),
+			[](const menu_item &item) { return item.label == "Race type"; }) == 1);
+		items = host->cabinet_game_menu_items();
+		assert(has(items, "Car color") && has(items, "Difficulty") && !has(items, "Language"));
+		assert(std::none_of(items.begin(), items.end(),
+			[](const menu_item &item) { return item.label == "Race type"; }));
+	}
+	context.standalone_cabinet = true;
+	host->booted();
+	assert(machine.eeprom()[12] == 0 && !machine.link_single_racer());
+	machine.disable_link();
+	context.link_player = 0;
+	host = make_game_host();
+	host->start(context);
+	host->before_boot();
+	assert(machine.eeprom()[12] == 1 && machine.link_single_racer());
+	auto items = host->game_menu_items();
+	const auto race = std::find_if(items.begin(), items.end(),
+		[](const menu_item &item) { return item.label == "Race type"; });
+	assert(race != items.end() && race->value() == "Grand Prix");
+	race->change(1);
+	assert(race->value() == "Normal" && host->menu_closed() == game_host::restart::game);
+	assert(machine.eeprom()[12] == 0 && !machine.link());
+	assert(!host->booted());
+	puts("VR solo race type: menu, persistence, single-racer vblank/snapshots and linked roles passed");
+}
+
+static void solo_race_type_with_roms(const char *dir, bool native)
+{
+	model1 machine(load_regions(dir, game::vr::ID));
+	machine.set_drawing(false);
+	rec::context runtime;
+	if (native) {
+		rec::hints map;
+		assert(map.read("assets/games/vr/vr_map.txt"));
+		runtime.attach(machine.cpu(), "vr");
+		assert(rec::build_native(machine.maincpu_rom(), map));
+		machine.run_cpu = [&](int cycles) { runtime.run(cycles); };
+	}
+	bool pc_mode = true;
+	host_context context{.machine = machine, .pc_mode = pc_mode};
+	context.standalone_cabinet = true;
+	context.settings_changed = [] {};
+	auto host = make_game_host();
+	host->start(context);
+	const auto boot = [&] {
+		host->before_boot();
+		for (int attempt = 0; attempt < 3; ++attempt) {
+			machine.reset();
+			if (native) runtime.attach(machine.cpu(), "vr");
+			machine.forget_camera();
+			std::fill_n(machine.m_inputs, 3, uint8_t(0xff));
+			for (int f = 0; f < 900 && !machine.past_boot(); ++f) machine.run_frame();
+			assert(machine.past_boot());
+			if (!host->booted()) return;
+		}
+		assert(false && "solo race settings did not settle");
+	};
+	boot();
+	for (int type : {1, 0}) {
+		auto items = host->game_menu_items();
+		for (auto &item : items) {
+			if (item.label == "Race type") item.change(1);
+			if (item.label == "Course select")
+				item.change(1 - game::vr::machine_setting_value(machine, game::vr::machine_setting::course_select));
+		}
+		assert(host->menu_closed() == game_host::restart::game);
+		boot();
+		assert(game::vr::machine_setting_value(machine, game::vr::machine_setting::race_type) == type);
+		assert((machine.eeprom_words()[6] >> 8) == type && machine.link_single_racer() == bool(type));
+		assert(machine.set_cheats(game::vr::EXTEND_TIME));
+		for (int f = 0; f < 5000 && machine.work_ram()[0x1138] != 0x14; ++f) {
+			machine.m_inputs[0] = uint8_t(~(f % 120 < 6 ? 0x10 : 0));
+			machine.set_analog_input(0, 0x80);
+			machine.set_analog_input(1, 0x30);
+			machine.set_analog_input(2, 0x30);
+			host->before_frame();
+			machine.run_frame();
+			host->after_frame();
+		}
+		assert(machine.work_ram()[0x1138] == 0x14);
+		const uint32_t starting_time = machine.read32(machine.read32(0x501968));
+		assert(machine.read32(0x50116c) >= starting_time + 900 &&
+			machine.read32(0x50116c) <= starting_time + 960);
+		const int laps = machine.read8(0x5011a4);
+		printf("VR solo %s Beginner: %d laps (%s)\n",
+			type ? "Grand Prix" : "Normal", laps, native ? "native" : "interpreter");
+		assert(laps == (type ? 20 : 5));
+		if (type) {
+			assert(machine.link()->read(3) == 1);
+			assert(host->quick_restart_race());
+			assert(machine.work_ram()[0x1138] == 0x12 && machine.link_single_racer());
+			host = make_game_host();
+			host->start(context);
+			boot();
+			assert(machine.link_single_racer() && (machine.eeprom_words()[6] >> 8) == 1);
+		}
+	}
+}
+
+// GitHub issue 8 (2026-12-22): "the track map in REPLAY, sometimes disappear, sometimes smaller, sometimes the cross is not
+// in the map". --replay-map PACK FOLDER COURSE [REVERSE]: the test driver races the course of the pack's wheel, the race
+// is recorded, and the replay is drawn in the player's four views at several moments, beside the race picture of the same
+// moment. The pictures are 2x and 16:9, as in the screenshots of the report.
+static void replay_map_with_pack(const char *pack, const char *pictures, int course, int reverse)
+{
+	setvbuf(stdout, nullptr, _IONBF, 0);
+	auto regions = load_course_pack(pack);
+	const int entries = int(game::vr::course_pack_names(regions).size());
+	model1 live(std::move(regions));
+	live.set_drawing(true);
+	live.set_aspect(1.7778f);
+	live.set_render_scale(2);
+	auto host = make_game_host();
+	host->load_settings({});
+	bool pc_mode = true;
+	host_context context{.machine = live, .pc_mode = pc_mode};
+	host->start(context);
+	live.reset();
+	rec::context runtime;
+	rec::hints map;
+	assert(map.read("assets/games/vr/vr_map.txt") && map.read("assets/games/vr/vr_pack_map.txt"));
+	runtime.attach(live.cpu(), "vr");
+	assert(rec::build_native(live.maincpu_rom(), map));
+	live.run_cpu = [&](int cycles) { runtime.run(cycles); };
+	game::vr::course_chooser chooser;
+	chooser.set({ course, reverse, 0 }, entries);
+	game::vr::autopilot pilot;
+	const auto save = [&](model1 &machine, const std::string &name) {
+		const std::string path = std::string(pictures) + "/" + name + ".png";
+		assert(write_png(path.c_str(), machine.frame().data(), machine.frame_w(), machine.frame_h()));
+	};
+	constexpr int START = 300, RECORDED = 2400, STEP = 150;
+	std::optional<race_replay::race_recorder> recorder;
+	int racing = 0, frame = 0;
+	while (racing < START + RECORDED && frame < 12000) {
+		++frame;
+		chooser.frame(live);
+		const uint8_t phase = live.work_ram()[0x1138];
+		const bool coin = frame >= 1000 && frame < 1010, start = frame >= 1120 && frame < 1130;
+		live.m_inputs[0] = uint8_t(~((coin ? 1 : 0) | (start ? 0x10 : 0)));
+		int wheel = chooser.wheel() >= 0 ? chooser.wheel() : 128;
+		int gas = chooser.accelerator() >= 0 ? chooser.accelerator() : phase == 0x14 ? 0xff : 0x30, brake = 0x30;
+		if (phase == 0x14 && racing > 30) pilot.drive(live, racing, wheel, gas, brake);
+		assert(live.set_analog_input(0, uint8_t(wheel)) && live.set_analog_input(1, uint8_t(gas)) &&
+			live.set_analog_input(2, uint8_t(brake)));
+		if (phase == 0x14 && racing == START && !recorder) {
+			recorder.emplace(live, race_replay::race_recording::MAX_BYTES, race_replay::recording_mode::scenes);
+			assert(recorder->start().empty());
+		}
+		host->before_frame();
+		if (recorder) assert(recorder->begin_frame().empty());
+		live.run_frame();
+		if (recorder) assert(recorder->end_frame().empty());
+		host->after_frame();
+		live.m_audio_out.clear();
+		if (phase == 0x14) {
+			++racing;
+			if (recorder && (racing - START) % STEP == 0) save(live, "race-" + std::to_string(racing - START));
+		}
+	}
+	assert(recorder && racing == START + RECORDED);
+	recorder->stop();
+	printf("VR replay map: course %d reverse %d, %d race frames recorded from race frame %d\n", course, reverse, RECORDED, START);
+	auto replay_regions = load_course_pack(pack);
+	replay_regions.replay_presentation = true;
+	model1 replay(std::move(replay_regions));
+	replay.set_drawing(true);
+	replay.set_aspect(1.7778f);
+	replay.set_render_scale(2);
+	replay.sync_replay_render_settings(live);
+	race_replay::race_player scenes(replay, recorder->share(), [] {
+		assert(false && "scene playback must not reconstruct simulation");
+		return std::string("unexpected reconstruction");
+	}, {}, race_replay::race_player::mode::scenes);
+	assert(scenes.start(RECORDED).empty());
+	assert(game::vr::initialize_replay_camera(replay));
+	const auto first = *replay.replay_camera_override();
+	for (int at = STEP; at <= RECORDED; at += STEP)
+		for (int view = 0; view < 4; view++) {
+			auto camera = first;
+			camera.owner = 0;
+			camera.view = view;
+			camera.cockpit = view == 1;
+			assert(replay.set_replay_camera(camera));
+			assert(scenes.seek(at).empty());
+			save(replay, "replay-" + std::to_string(at) + "-view" + std::to_string(view));
+		}
+	printf("VR replay map: %d moments, 4 views each\n", RECORDED / STEP);
+}
+
+static void ranking_time_display(const char *dir, bool native)
+{
+	model1 machine(load_regions(dir, game::vr::ID));
+	machine.set_drawing(false);
+	rec::context runtime;
+	bool pc_mode = true;
+	host_context context{.machine = machine, .pc_mode = pc_mode};
+	auto host = make_game_host();
+	host->start(context);
+	if (native) {
+		rec::hints map;
+		assert(map.read("assets/games/vr/vr_map.txt"));
+		runtime.attach(machine.cpu(), "vr");
+		assert(rec::build_native(machine.maincpu_rom(), map));
+		machine.run_cpu = [&](int cycles) { runtime.run(cycles); };
+	}
+	machine.reset();
+	if (native) runtime.attach(machine.cpu(), "vr");
+	for (int f = 0; f < 900 && !machine.past_boot(); ++f) machine.run_frame();
+	assert(machine.past_boot());
+	const auto cpu = machine.cpu().save_state();
+	for (int minutes : {0, 9, 10, 16, 20, 99}) {
+		machine.write32(0x40e010, uint32_t(minutes * 1920 + 5 * 32));
+		machine.write32(0x501924, 0x702580);
+		machine.write32(0x500100, 0xfe0000);
+		machine.cpu().set_reg(10, 0x40e000);
+		machine.cpu().set_reg(31, 0x500100);
+		machine.cpu().pc_ref() = 0xfc3dc2;
+		if (native) runtime.reset_run_state();
+		bool in_helper = false, cleared = false;
+		for (int i = 0; i < 200000 && machine.cpu().pc() != 0xffe782; ++i) {
+			if (machine.cpu().pc() == 0xffef26) in_helper = true;
+			if (in_helper && machine.cpu().pc() == 0xffe8a7) {
+				assert((machine.cpu().reg(1) & 0xff) == ' ' && machine.cpu().reg(22) == 0x7025ce);
+				cleared = true;
+			}
+			if (native) runtime.run(1); else machine.cpu().step();
+		}
+		assert(machine.cpu().pc() == 0xffe782);
+		assert(cleared == (minutes < 10));
+		assert(machine.cpu().reg(1) == 500);
+		const uint32_t sp = machine.cpu().reg(31);
+		assert(machine.read32(sp) == uint32_t(minutes));
+		assert(machine.read32(sp + 4) == 2 && machine.read32(sp + 8) ==
+			(minutes < 10 ? 0x7025ae : 0x7025b0));
+		assert(machine.read32(sp + 12) == 0x8200);
+		for (int i = 0; i < 1000 && machine.cpu().pc() != 0xffe848; ++i)
+			if (native) runtime.run(1); else machine.cpu().step();
+		assert(machine.cpu().pc() == 0xffe848);
+		machine.cpu().load_state(cpu);
+	}
+	printf("VR ranking time formatter: selected 0-99 minute inputs passed (%s)\n",
+		native ? "native" : "interpreter");
+}
+
+// vr-complete: a course set keeps its own ranking tables. The settings settle after a boot (a second player joins only
+// then), the race type changes no table, and the set gets no Normal and Grand Prix files. --pack-rankings PACK
+static void pack_rankings(const char *pack)
+{
+	model1 machine(load_course_pack(pack));
+	machine.set_drawing(false);
+	bool pc_mode = true;
+	host_context context{.machine = machine, .pc_mode = pc_mode};
+	context.standalone_cabinet = true;
+	context.settings_changed = [] {};
+	auto host = make_game_host();
+	host->start(context);
+	const auto boot = [&] {
+		host->before_boot();
+		for (int attempt = 0; attempt < 3; ++attempt) {
+			machine.reset();
+			machine.forget_camera();
+			for (int f = 0; f < 900 && !machine.past_boot(); ++f) machine.run_frame();
+			assert(machine.past_boot());
+			if (!host->booted()) return;
+		}
+		assert(false && "the settings of a course set did not settle");
+	};
+	const auto tables = [&] {
+		return std::vector<uint8_t>(machine.nvram().begin() + 0xe000, machine.nvram().begin() + 0xe700);
+	};
+	boot();
+	assert(host->additional_save_names().empty() && host->additional_saves().empty());
+	const auto before = tables();
+	assert(std::string(before.begin() + 0x6d0, before.begin() + 0x6df) == "S-RAM CHECK OK ");
+	assert(game::vr::set_machine_setting(machine, game::vr::machine_setting::race_type, 1));
+	boot();
+	host->before_frame();
+	machine.run_frame();
+	host->after_frame();
+	assert(tables() == before);
+	puts("VR course set rankings: the set keeps its own tables, and its settings settle after a boot");
+}
+
+static void separate_rankings(const char *dir)
+{
+	model1 machine(load_regions(dir, game::vr::ID));
+	machine.set_drawing(false);
+	bool pc_mode = true;
+	host_context context{.machine = machine, .pc_mode = pc_mode};
+	context.standalone_cabinet = true;
+	context.settings_changed = [] {};
+	auto host = make_game_host();
+	host->start(context);
+	const auto boot = [&] {
+		host->before_boot();
+		for (int attempt = 0; attempt < 4; ++attempt) {
+			machine.reset();
+			machine.forget_camera();
+			for (int f = 0; f < 900 && !machine.past_boot(); ++f) machine.run_frame();
+			assert(machine.past_boot());
+			if (!host->booted()) return;
+		}
+		assert(false && "VR ranking settings did not settle");
+	};
+	const auto switch_mode = [&] {
+		auto items = host->game_menu_items();
+		auto race = std::find_if(items.begin(), items.end(),
+			[](const menu_item &item) { return item.label == "Race type"; });
+		assert(race != items.end());
+		race->change(1);
+		assert(host->menu_closed() == game_host::restart::game);
+		host->before_restart();
+		boot();
+	};
+	const auto snapshot = [&] {
+		return std::vector<uint8_t>(machine.nvram().begin() + 0xe000, machine.nvram().begin() + 0xe6c0);
+	};
+	boot();
+	const auto defaults = machine.nvram();
+	{
+		auto legacy = defaults;
+		game::vr::rankings migrated;
+		migrated.prepare(legacy, 1);
+		assert(migrated.pending() && legacy[0xe6d0] == 0);
+		assert(!migrated.saved(0).empty() && migrated.saved(1).empty());
+		legacy = defaults; // Simulate the ROM initializing the missing Grand Prix table.
+		migrated.capture(legacy);
+		assert(!migrated.pending() && !migrated.saved(1).empty());
+		migrated.prepare(legacy, 0);
+		assert(std::equal(legacy.begin() + 0xe000, legacy.begin() + 0xe6c0,
+			defaults.begin() + 0xe000));
+		auto corrupt = defaults;
+		std::fill(corrupt.begin() + 0xe6c0, corrupt.begin() + 0xe6c4, 0);
+		game::vr::rankings recovery;
+		assert(recovery.load(0, migrated.saved(0)));
+		recovery.prepare(corrupt, 0);
+		assert(!recovery.pending() && std::equal(corrupt.begin() + 0xe6c0,
+			corrupt.begin() + 0xe6c4, defaults.begin() + 0xe6c0));
+	}
+	const uint32_t normal_default_time = machine.read32(0x40e004);
+	machine.write32(0x40e004, 1234);
+	machine.write32(0x40e014, 0x004d524e);
+	const auto normal = snapshot();
+	const auto unrelated = machine.nvram()[0xe6c8];
+	switch_mode();
+	assert(game::vr::machine_setting_value(machine, game::vr::machine_setting::race_type) == 1);
+	assert(machine.read32(0x40e004) == normal_default_time * 4 &&
+		machine.nvram()[0xe6c8] == unrelated);
+	for (size_t entry = 0xe000; entry < 0xe6c0; entry += 0x18)
+		for (size_t field : {size_t(4), size_t(0x10)}) {
+			const size_t offset = entry + field;
+			const uint32_t original = uint32_t(defaults[offset]) | uint32_t(defaults[offset + 1]) << 8 |
+				uint32_t(defaults[offset + 2]) << 16 | uint32_t(defaults[offset + 3]) << 24;
+			assert(machine.read32(0x400000 + offset) == original * 4);
+		}
+	const auto cpu = machine.cpu().save_state();
+	machine.write32(0x501174, 2);
+	machine.write8(0x501934, 0);
+	machine.write32(0x501168, 30000);
+	machine.write32(0x501320, 0x400d00);
+	machine.write32(0x500100, 0xfe0000);
+	machine.cpu().set_reg(31, 0x500100);
+	machine.cpu().pc_ref() = 0xfc40ce;
+	for (int i = 0; i < 1000 && machine.cpu().pc() != 0xfe0000; ++i) machine.cpu().step();
+	assert(machine.cpu().pc() == 0xfe0000 && (machine.read32(0x5018fc) & 1));
+	const auto slot = machine.read32(0x501918);
+	const auto record = machine.read32(slot);
+	assert(machine.read32(record + 4) == 30000);
+	machine.write32(record + 0x14, 0x00505847);
+	machine.cpu().load_state(cpu);
+	const auto grand_prix = snapshot();
+	switch_mode();
+	assert(snapshot() == normal && machine.nvram()[0xe6c8] == unrelated);
+	auto saves = host->additional_saves();
+	assert(saves.size() == 2);
+	auto restored = make_game_host();
+	restored->start(context);
+	for (const auto &save : saves) assert(restored->load_additional_save(save.name, save.data));
+	assert(!restored->load_additional_save(saves[0].name, std::span<const uint8_t>()));
+	assert(!restored->load_additional_save("unknown", saves[0].data));
+	auto invalid = saves[0].data;
+	std::fill(invalid.begin() + 0x6c0, invalid.begin() + 0x6c4, 0);
+	assert(!restored->load_additional_save(saves[0].name, invalid));
+	host = std::move(restored);
+	boot();
+	assert(snapshot() == normal);
+	switch_mode();
+	assert(snapshot() == grand_prix && machine.nvram()[0xe6c8] == unrelated);
+	auto reopened = make_game_host();
+	reopened->start(context);
+	for (const auto &save : saves) assert(reopened->load_additional_save(save.name, save.data));
+	host = std::move(reopened);
+	machine.nvram()[0xe6d0] = 0;
+	boot();
+	assert(snapshot() == grand_prix);
+	auto lan = host->lan_settings();
+	assert(lan.size() == 3);
+	lan[1] = 0;
+	assert(host->apply_lan_settings(lan));
+	host->before_restart();
+	boot();
+	assert(snapshot() == normal);
+	lan[1] = 1;
+	assert(host->apply_lan_settings(lan));
+	host->before_restart();
+	boot();
+	assert(snapshot() == grand_prix);
+	puts("VR rankings: Normal and Grand Prix defaults, switching and reload passed");
+}
+
+static void shared_rankings(const char *dir)
+{
+	std::array<std::unique_ptr<model1>, 4> machines;
+	std::array<std::unique_ptr<host_context>, 4> contexts;
+	std::array<std::unique_ptr<game_host>, 4> hosts;
+	bool pc_mode = true;
+	for (int p = 0; p < 4; ++p) {
+		machines[p] = std::make_unique<model1>(load_regions(dir, game::vr::ID));
+		machines[p]->set_drawing(false);
+		contexts[p] = std::make_unique<host_context>(host_context{.machine = *machines[p], .pc_mode = pc_mode});
+		contexts[p]->standalone_cabinet = true;
+		contexts[p]->settings_changed = [] {};
+		hosts[p] = make_game_host();
+		hosts[p]->start(*contexts[p]);
+		hosts[p]->before_boot();
+		for (int attempt = 0; attempt < 4; ++attempt) {
+			machines[p]->reset();
+			machines[p]->forget_camera();
+			for (int f = 0; f < 900 && !machines[p]->past_boot(); ++f) machines[p]->run_frame();
+			assert(machines[p]->past_boot());
+			if (!hosts[p]->booted()) break;
+			assert(attempt < 3);
+		}
+		machines[p]->work_ram()[0x1138] = 3;
+	}
+	const std::vector<uint8_t> defaults(machines[0]->nvram().begin() + 0xe000,
+		machines[0]->nvram().begin() + 0xe6c0);
+	auto set_record = [](model1 &m, uint32_t time, uint32_t initials) {
+		m.write32(0x40e004, time);
+		m.write32(0x40e010, time);
+		m.write32(0x40e014, initials);
+	};
+	auto insert_record = [&](model1 &m, uint32_t time, uint32_t initials) {
+		for (int entry = 23; entry > 0; --entry)
+			for (int field = 4; field < 0x18; field += 4)
+				m.write32(0x40e000 + entry * 0x18 + field,
+					m.read32(0x40e000 + (entry - 1) * 0x18 + field));
+		set_record(m, time, initials);
+	};
+	auto share = [&] {
+		std::array<game_host *, 2> players{hosts[0].get(), hosts[1].get()};
+		hosts[0]->sync_local_game_data(players);
+	};
+	auto expect = [&](std::initializer_list<uint32_t> times) {
+		for (int p = 0; p < 2; ++p) {
+			size_t i = 0;
+			for (const auto time : times) assert(machines[p]->read32(0x40e004 + 0x18 * i++) == time);
+		}
+	};
+	set_record(*machines[0], 1500, 0x414141);
+	set_record(*machines[1], 1700, 0x424242);
+	machines[1]->work_ram()[0x1138] = 0x1e;
+	share();
+	assert(machines[0]->read32(0x40e004) == 1500 && machines[1]->read32(0x40e004) == 1700);
+	machines[1]->work_ram()[0x1138] = 3;
+	share();
+	expect({1500, 1700});
+	insert_record(*machines[0], 1100, 0x434343);
+	insert_record(*machines[1], 1200, 0x444444);
+	share();
+	expect({1100, 1200, 1500, 1700});
+	insert_record(*machines[0], 900, 0x454545);
+	insert_record(*machines[1], 900, 0x454545);
+	share();
+	expect({900, 900, 1100, 1200, 1500, 1700});
+	share();
+	expect({900, 900, 1100, 1200, 1500, 1700});
+	const auto first = hosts[0]->additional_saves();
+	const auto second = hosts[1]->additional_saves();
+	assert(first.size() == 1 && second.size() == 1 && first[0].data == second[0].data);
+	auto switch_mode = [&](int mode) {
+		for (int p = 0; p < 2; ++p) {
+			assert(game::vr::set_machine_setting(*machines[p], game::vr::machine_setting::race_type, mode));
+			hosts[p]->before_restart();
+			hosts[p]->before_boot();
+			for (int attempt = 0; attempt < 4; ++attempt) {
+				machines[p]->reset();
+				machines[p]->forget_camera();
+				for (int f = 0; f < 900 && !machines[p]->past_boot(); ++f) machines[p]->run_frame();
+				assert(machines[p]->past_boot());
+				if (!hosts[p]->booted()) break;
+				assert(attempt < 3);
+			}
+			machines[p]->work_ram()[0x1138] = 3;
+		}
+	};
+	switch_mode(1);
+	set_record(*machines[0], 5000, 0x464646);
+	set_record(*machines[1], 6000, 0x474747);
+	share();
+	expect({5000, 6000});
+	const auto gp_first = hosts[0]->additional_saves();
+	const auto gp_second = hosts[1]->additional_saves();
+	assert(gp_first.size() == 2 && gp_second.size() == 2 &&
+		gp_first[1].data == gp_second[1].data && gp_first[0].data == first[0].data);
+	switch_mode(0);
+	expect({900, 900, 1100, 1200, 1500, 1700});
+	set_record(*machines[2], 800, 0x484848);
+	set_record(*machines[3], 700, 0x494949);
+	std::array<game_host *, 4> players{hosts[0].get(), hosts[1].get(), hosts[2].get(), hosts[3].get()};
+	hosts[0]->sync_local_game_data(players);
+	for (const auto &m : machines) {
+		size_t i = 0;
+		for (uint32_t time : {700, 800, 900, 900, 1100, 1200, 1500, 1700})
+			assert(m->read32(0x40e004 + 0x18 * i++) == time);
+	}
+	for (int p = 1; p < 4; ++p)
+		assert(hosts[p]->additional_saves()[1].data == hosts[0]->additional_saves()[1].data);
+	for (int p = 0; p < 4; ++p) {
+		const auto marker = machines[p]->nvram()[0xdf00];
+		machines[p]->nvram()[0xdf00] = 0xff;
+		hosts[p]->after_frame();
+		machines[p]->nvram()[0xdf00] = marker;
+		std::copy(defaults.begin(), defaults.end(), machines[p]->nvram().begin() + 0xe000);
+	}
+	hosts[0]->sync_local_game_data(players);
+	for (const auto &m : machines)
+		assert(std::equal(defaults.begin(), defaults.end(), m->nvram().begin() + 0xe000));
+	puts("VR local rankings: four players, concurrent results, duplicate times and race modes passed");
+}
+
 int main(int argc, char **argv)
 {
+	if ((argc == 5 || argc == 6) && std::string(argv[2]) == "--replay-map") {
+		replay_map_with_pack(argv[1], argv[3], atoi(argv[4]), argc == 6 ? atoi(argv[5]) : 0);
+		return 0;
+	}
 	if ((argc == 3 || argc == 4) && std::string(argv[2]) == "--replay-lights") {
 		replay_lights_with_pack(argv[1], argc == 4 ? argv[3] : nullptr);
 		return 0;
 	}
 	if (argc == 4 && std::string(argv[2]) == "--replay-cars") {
 		replay_more_cars_with_pack(argv[1], atoi(argv[3]));
+		return 0;
+	}
+	if (argc == 3 && std::string(argv[2]) == "--menu-title-font") {
+		model1 machine(load_regions(argv[1], game::vr::ID));
+		auto host = make_game_host();
+		bool pc_mode = true;
+		host_context context{.machine = machine, .pc_mode = pc_mode};
+		host->start(context);
+		const auto titles = host->menu_titles();
+		assert(titles.paused.width == 106 && titles.paused.height == 24);
+		assert(titles.menu.width == 70 && titles.menu.height == 24);
+		for (char c : {'A', 'Z', '<', '>'}) {
+			const auto &image = titles.options[c - 0x20];
+			assert(image.width == 8 && image.height == 16 && image.rgba.size() == 8 * 16 * 4);
+			bool ink = false;
+			for (size_t i = 3; i < image.rgba.size(); i += 4) ink |= image.rgba[i] != 0;
+			assert(ink);
+		}
+		bool black = false, colored = false;
+		for (int c = 0x20; c <= 0x5f; ++c) {
+			const auto &option = titles.options[c - 0x20].rgba;
+			for (size_t i = 0; i < option.size(); i += 4) {
+				if (!option[i + 3]) continue;
+				if (option[i] || option[i + 1] || option[i + 2]) colored = true;
+				else black = true;
+			}
+		}
+		assert(!black && colored);
+		for (const char c : std::string("0123456789:<>")) {
+			const auto &option = titles.options[c - 0x20].rgba;
+			const auto &outlined = titles.replay_options[c - 0x20];
+			assert(outlined.width == 8 && outlined.height == 16 && outlined.rgba.size() == option.size());
+			bool outline = false;
+			for (size_t i = 0; i < option.size(); i += 4) {
+				assert(std::equal(option.begin() + i, option.begin() + i + 3, outlined.rgba.begin() + i));
+				if (outlined.rgba[i + 3] && !outlined.rgba[i] && !outlined.rgba[i + 1] && !outlined.rgba[i + 2]) {
+					assert(!option[i + 3]);
+					outline = true;
+				} else assert(option[i + 3] == outlined.rgba[i + 3]);
+			}
+			assert(outline);
+		}
+		const auto &option_a = titles.options['A' - 0x20].rgba;
+		for (size_t i = 0; i < option_a.size(); i += 4)
+			if (option_a[i + 3])
+				assert(option_a[i] == 255 && option_a[i + 1] == 239 && option_a[i + 2] == 66);
+		bool heading_yellow = false;
+		for (size_t i = 0; i < titles.paused.rgba.size(); i += 4)
+			heading_yellow |= titles.paused.rgba[i + 3] && titles.paused.rgba[i] == 255 &&
+				titles.paused.rgba[i + 1] == 239 && titles.paused.rgba[i + 2] == 66;
+		assert(heading_yellow);
+		assert(titles.options['a' - 0x20].rgba.empty());
+		assert(titles.options['`' - 0x20].rgba.empty());
+		for (char c : {'A', 'a', 'Z', 'z'}) {
+			const auto &image = titles.descriptions[c - 0x20];
+			assert(image.width == 8 && image.height == 8 && image.rgba.size() == 8 * 8 * 4);
+			bool ink = false;
+			for (size_t i = 3; i < image.rgba.size(); i += 4) ink |= image.rgba[i] != 0;
+			assert(ink);
+		}
+		assert(titles.descriptions['A' - 0x20].rgba != titles.descriptions['a' - 0x20].rgba);
+		black = colored = false;
+		const auto &description_a = titles.descriptions['A' - 0x20].rgba;
+		for (size_t i = 0; i < description_a.size(); i += 4) {
+			if (!description_a[i + 3]) continue;
+			if (description_a[i] || description_a[i + 1] || description_a[i + 2]) colored = true;
+			else black = true;
+		}
+		assert(black && colored);
+		for (const auto *image : {&titles.paused, &titles.menu}) {
+			assert(image->rgba.size() == size_t(image->width * image->height * 4));
+			for (int c = 0; c < (image->width + 2) / 18; c++) {
+				bool ink = false;
+				for (int y = 0; y < image->height; y++)
+					for (int x = c * 18; x < c * 18 + 16; x++)
+						ink |= image->rgba[(size_t(y) * image->width + x) * 4 + 3] != 0;
+				assert(ink);
+			}
+		}
+		puts("VR menu title font: both ROM captions decoded");
+		return 0;
+	}
+	if (argc == 3 && std::string(argv[2]) == "--pack-rankings") {
+		pack_rankings(argv[1]);
+		return 0;
+	}
+	if (argc == 3 && std::string(argv[2]) == "--rankings") {
+		ranking_time_display(argv[1], false);
+		ranking_time_display(argv[1], true);
+		separate_rankings(argv[1]);
+		shared_rankings(argv[1]);
+		return 0;
+	}
+	if ((argc == 3 || argc == 4) && std::string(argv[2]) == "--solo-race-type") {
+		solo_race_type_with_roms(argv[1], argc == 4 && std::string(argv[3]) == "--native");
+		return 0;
+	}
+	solo_race_type();
+	if (argc == 3 && std::string(argv[2]) == "--replay-reset-retention") {
+		model1_video_test::replay_reset_retention(argv[1]);
+		model1_video_test::replay_reset_retention(argv[1], true);
 		return 0;
 	}
 	if (argc == 3 && std::string(argv[2]) == "--rival-wheels") {
@@ -3892,6 +4883,10 @@ int main(int argc, char **argv)
 		race_restart_with_roms(argv[1], true, false, false);
 		return 0;
 	}
+	if (argc == 3 && std::string(argv[2]) == "--replay-session-native") {
+		race_restart_with_roms(argv[1], true, false, false, true);
+		return 0;
+	}
 	if ((argc == 5 || argc == 6) && std::string(argv[2]) == "--profile-replay") {
 		int frames = 0;
 		const std::string value = argv[4];
@@ -3903,6 +4898,8 @@ int main(int argc, char **argv)
 		return profile_race_replay(argv[1], argv[3], frames, argc == 6 ? argv[5] : "views");
 	}
 	replay_playback_timing();
+	replay_unchanged_controls();
+	if (argc == 2 && std::string(argv[1]) == "--replay-timing") return 0;
 	replay_audio_capture_and_gate();
 	replay_pad_layout();
 	replay_progress_display();
@@ -3912,7 +4909,10 @@ int main(int argc, char **argv)
 	if (argc == 2 || ((argc == 3 || (argc == 4 && std::string(argv[3]) == "--camera-pictures")) &&
 		std::string(argv[2]) == "--native")) {
 		const bool native = argc >= 3;
-		if (!native) replay_input_images_with_roms(argv[1], nullptr);
+		if (!native) {
+			replay_input_images_with_roms(argv[1], nullptr);
+			model1_video_test::replay_reset_retention(argv[1]);
+		}
 		race_restart_with_roms(argv[1], native, argc == 4);
 		race_replay_with_roms(argv[1], native, argc == 4);
 		linked_replay_with_roms(argv[1], native);
@@ -3921,15 +4921,22 @@ int main(int argc, char **argv)
 	if (argc != 1) {
 		fprintf(stderr, "Usage: %s [regions-directory [--native [--camera-pictures]]]\n"
 			"       %s --replay-controls\n"
+			"       %s --replay-timing\n"
 			"       %s regions-directory --replay-boats [picture-directory]\n"
 			"       %s regions-directory --linked-replay-native\n"
 			"       %s regions-directory --scene-recording-native\n"
+			"       %s regions-directory --replay-session-native\n"
 			"       %s regions-directory --race-menu-policy\n"
+			"       %s regions-directory --solo-race-type [--native]\n"
+			"       %s regions-directory --menu-title-font\n"
+			"       %s regions-directory --rankings\n"
+			"       %s regions-directory --replay-reset-retention\n"
 			"       %s regions-directory --rival-wheels\n"
 			"       %s regions-directory --game-over-rotation [picture-directory]\n"
 			"       %s regions-directory --replay-input-icons [picture-directory]\n"
 			"       %s regions-directory --profile-replay mode frames [scenario]\n",
-			argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+			argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
+			argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
 		return 1;
 	}
 	for (auto size : {SDL_Point{800, 600}, SDL_Point{801, 601}})

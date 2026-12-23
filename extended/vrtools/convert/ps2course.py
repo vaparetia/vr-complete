@@ -44,6 +44,8 @@ FORK_KIND = 0x40                    # vr-complete (report 24): the road of a for
 FORK_SPACING = 6.0                  # the sections of a fork are this far apart along its line
 FORK_OPEN_NEAR = 30.0               # `open_to_road` on a 32X course: the sections this near a fork's line
 FORK_ON = 1.0                       # a section of a fork is kept when its band reaches this near the line of the fork or nearer
+FORK_WIDE = 1.5                     # vr-complete (GitHub issue 8, report 4): a band of a fork wider than this many times the
+                                    # middle width of its fork is clipped to that width about the line of the fork
 
 
 # ---- frame -------------------------------------------------------------------------------------------------------
@@ -455,6 +457,15 @@ def _quad(corners, d) -> Quad16:
     return Quad16(tuple(tuple(float(v) for v in p) for p in c), centre, direction_attr(d[0], d[1]))
 
 
+def _across(w: Quad16) -> bool:
+    """The longest edge of the quad `w` (a wall strip) is more than 45 degrees off the direction of its band (its attr)."""
+    phi = -(w.attr & 0xFFFF) * 2 * math.pi / 65536             # (collision.direction_attr: -atan2(dx, dz))
+    dx, dz = math.sin(phi), math.cos(phi)
+    c = [(p[0], p[2]) for p in w.corners]
+    ex, ez = max(((c[(k + 1) % 4][0] - c[k][0], c[(k + 1) % 4][1] - c[k][1]) for k in range(4)), key=lambda e: math.hypot(*e))
+    return abs(ex * dz - ez * dx) > math.hypot(ex, ez) * math.sqrt(0.5)
+
+
 def _apart(a: Quad16, b: Quad16, margin: float) -> bool:
     """The XZ footprints of two convex quads do not overlap by more than `margin` (separating-axis test)."""
     pa, pb = [(c[0], c[2]) for c in a.corners], [(c[0], c[2]) for c in b.corners]
@@ -554,6 +565,10 @@ def collision(secs: list[Section], extra_tarmac: list[Quad16] = (), pair: int | 
     if pair is not None:                      # the pit entry quad twice in a row: the game's PIT WORK check reads the entry quad
         extra.insert(pair + 1, extra[pair])   # OR THE NEXT in the list (collision.pit_entry_quad's pair, Phase 22j)
     if fork is not None:
+        # (GitHub issue 8, report 5: a wall strip of the lap across the road, with its middle on the road of a fork, stands
+        # across the mouth of that fork. On Sand Park one ran from the edge of the start straight to the island of the pit lane.)
+        from vrtools.convert.collision import _point_in_xz
+        walls = [w for w in walls if not (_across(w) and any(_point_in_xz(t.corners, w.centre[0], w.centre[2]) for t in fork.tarmac))]
         tarmac, verges, walls = tarmac + fork.tarmac, verges + fork.verges, walls + fork.walls
     tarmac = tarmac + extra                   # after the lap's own tarmac (the segment array credits them to the nearest points)
     quads = tarmac + verges + walls
@@ -828,14 +843,26 @@ def open_to_road(secs: list[Section], near: list | None = None) -> None:
     end at the cap (MAX_GROUND) keeps its wall, as on each course.
     `near` (a 32X course, his report of 2026-12-08): only the sections within FORK_OPEN_NEAR of a point of one of these lines
     (x, z), the lines of the forks. Elsewhere a ground end can be the end of the scan (SCAN_REACH from the racing line, not
-    from the band's middle): at Highland's top U-turn the wall went away there, and a car could leave the collision."""
+    from the band's middle): at Highland's top U-turn the wall went away there, and a car could leave the collision.
+    GitHub issue 8, report 5: there, a ground end at the end of the scan (SCAN_REACH) keeps its wall. The pit lane of Sand
+    Park starts beside the start line, and the start straight with the mouth of the lane is more than 45 units wide: the
+    right side of the road had no wall over 40 units. A side is also near when the end of its ground is within
+    FORK_OPEN_NEAR of such a point (the lane runs 43 units from the racing line)."""
+    pts = None
     if near is not None:
         pts = np.concatenate([np.asarray(f, float) for f in near]) if len(near) else np.zeros((0, 2))
-        secs = [sec for sec in secs if len(pts) and float(np.min(np.hypot(pts[:, 0] - sec.centre[0], pts[:, 1] - sec.centre[1]))) <= FORK_OPEN_NEAR]
+
+    def is_near(x: float, z: float) -> bool:
+        return pts is None or (len(pts) > 0 and float(np.min(np.hypot(pts[:, 0] - x, pts[:, 1] - z))) <= FORK_OPEN_NEAR)
+
+    def opens(ground: float) -> bool:               # (`near` given: not at the end of the scan, and near a fork's line)
+        return pts is None or (abs(ground) < SCAN_REACH - 0.5 and (is_near(sec.centre[0], sec.centre[1]) or is_near(*sec.at(ground)[::2])))
     for sec in secs:
-        if sec.wall_left is not None and sec.wall_left > -sec.ground_left + 1.0 and -sec.ground_left < -sec.left + MAX_GROUND - 0.5:
+        if sec.wall_left is not None and sec.wall_left > -sec.ground_left + 1.0 and -sec.ground_left < -sec.left + MAX_GROUND - 0.5 \
+                and opens(sec.ground_left):
             sec.wall_left = None
-        if sec.wall_right is not None and sec.wall_right > sec.ground_right + 1.0 and sec.ground_right < sec.right + MAX_GROUND - 0.5:
+        if sec.wall_right is not None and sec.wall_right > sec.ground_right + 1.0 and sec.ground_right < sec.right + MAX_GROUND - 0.5 \
+                and opens(sec.ground_right):
             sec.wall_right = None
 
 
@@ -873,7 +900,7 @@ def fork_pieces(course: Ps2Course, frame: Frame, ground: Ground, walls: Walls, s
         span = (b - a) % n
         arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))])
         href = float(secs[int(np.argmin(((cs - line[0]) ** 2).sum(1)))].height)
-        kept = []                                       # (its arc along the fork, the section) of each section, None: not kept
+        kept = []                                       # (its arc along the fork, the section, its point) of each section, None: not kept
         for p, d, s in zip(line, tangents_open(line), arc):
             sec = scan(ground, walls, p, d, href)
             if sec is not None:
@@ -882,13 +909,16 @@ def fork_pieces(course: Ps2Course, frame: Frame, ground: Ground, walls: Walls, s
                 at = (p[0] - sec.centre[0]) * r[0] + (p[1] - sec.centre[1]) * r[1]
                 if not sec.left - FORK_ON <= at <= sec.right + FORK_ON:
                     sec = None
-            kept.append((s, sec) if sec is not None else None)
+            kept.append((s, sec, p) if sec is not None else None)
+        kept = _fork_bands(kept)
         open_to_road([k[1] for k in kept if k is not None])
         for one, two in zip(kept, kept[1:]):
             if one is None or two is None:
                 continue
-            (s0, sa), (s1, sb) = one, two
-            d = (sb.centre[0] - sa.centre[0], sb.centre[1] - sa.centre[1])
+            (s0, sa, pa), (s1, sb, pb) = one, two
+            # (GitHub issue 8, report 4: the direction of the fork's line, not of the band centres. At the mouth of a fork the
+            # band centres moved along the road of the course, and a quad of Highland pointed 148 degrees off the road)
+            d = (pb[0] - pa[0], pb[1] - pa[1])
             out.tarmac.append(_quad([sb.at(sb.kerb_left, sb.h_left), sb.at(sb.kerb_right, sb.h_right), sa.at(sa.kerb_right, sa.h_right),
                                      sa.at(sa.kerb_left, sa.h_left)], d))
             out.verges += [v for v in _sides(sa, sb, d, out.walls) if v is not None]
@@ -896,6 +926,36 @@ def fork_pieces(course: Ps2Course, frame: Frame, ground: Ground, walls: Walls, s
             out.credits.append((a + min(span, front)) % n)
             out.reverse_credits.append((n - (a + min(span, rear)) % n) % n)
         out.lines.append([tuple(map(float, p)) for p in line])
+    return out
+
+
+def _fork_bands(kept: list) -> list:
+    """vr-complete (GitHub issue 8, report 4): the bands of a fork (`fork_pieces`) with each band wider than FORK_WIDE times the
+    middle width of the fork's bands clipped to that middle width about the line of the fork. Where a fork leaves the road of
+    the course, the scan across the fork's line runs along that road: on Highland a band was 80 units long, and its quad lay
+    across the road of the course (the wrong-way warning of the game in reverse)."""
+    widths = [k[1].right - k[1].left for k in kept if k is not None]
+    if not widths:
+        return kept
+    half = float(np.median(widths)) / 2
+    out = []
+    for k in kept:
+        if k is None or k[1].right - k[1].left <= 2 * half * FORK_WIDE:
+            out.append(k)
+            continue
+        s, sec, p = k
+        r = (sec.dirn[1], -sec.dirn[0])
+        at = (p[0] - sec.centre[0]) * r[0] + (p[1] - sec.centre[1]) * r[1]
+        left, right = max(sec.left, at - half), min(sec.right, at + half)
+        h_left, h_right = sec.at(left)[1], sec.at(right)[1]
+        # (report 5: a side that the clip does not cut keeps its kerb, its ground and its wall. At the mouth of the Sand Park
+        # pit lane the outer side of the first bands had no wall, and the floor of the fork ended there with no wall.)
+        cut_left, cut_right = left > sec.left + 1e-6, right < sec.right - 1e-6
+        out.append((s, replace(sec, left=left, right=right, h_left=h_left, h_right=h_right,
+                               kerb_left=left if cut_left else sec.kerb_left, kerb_right=right if cut_right else sec.kerb_right,
+                               ground_left=left if cut_left else sec.ground_left, ground_right=right if cut_right else sec.ground_right,
+                               wall_left=None if cut_left else sec.wall_left, wall_right=None if cut_right else sec.wall_right,
+                               divider=None, divider_end=None), p))
     return out
 
 
@@ -995,7 +1055,7 @@ def orient(quads: list[WorldQuad], road, keep_one_sided: bool = False) -> tuple[
             flip = n[0] * (cx - pts[k, 0]) + n[2] * (cz - pts[k, 1]) < 0
         if flip:
             a, b, c, d = q.p
-            q = WorldQuad((a, d, c, b), q.rgb, q.one_sided, q.palette)
+            q = replace(q, p=(a, d, c, b))
             turned += 1
         out.append(q)
     return out, turned
@@ -1076,7 +1136,7 @@ def lift_water(quads: list[WorldQuad], road_floor: float) -> tuple[list[WorldQua
     target = road_floor - WATER_BELOW_ROAD
     if level >= target:
         return quads, level
-    return [WorldQuad(tuple((p[0], target, p[2]) for p in q.p), q.rgb, q.one_sided, q.palette) if is_water(q) else q
+    return [replace(q, p=tuple((p[0], target, p[2]) for p in q.p)) if is_water(q) else q
             for q in quads], level
 
 
@@ -1143,7 +1203,7 @@ def place_banners(banners: list[list[WorldQuad]], pts, heights, gates: list[int]
         def move(p):
             dx, dz = p[0] - c[src][0], p[2] - c[src][1]
             return (c[dst][0] + ca * dx - sa * dz, p[1] - h[src] + h[dst], c[dst][1] + sa * dx + ca * dz)
-        out.append([WorldQuad(tuple(move(p) for p in q.p), q.rgb, q.one_sided, q.palette) for q in faces])
+        out.append([replace(q, p=tuple(move(p) for p in q.p)) for q in faces])
         moves.append((src, dst))
     return out, moves
 
@@ -1193,7 +1253,12 @@ def scenery(course: Ps2Course, frame: Frame, keep_near, thin: float = THIN, road
     # drawn and the land was drawn from below). So the corners go the other way here.
     sided = getattr(course, "one_sided_scenery", False)
     if sided:
-        quads = [WorldQuad((q.p[0], q.p[3], q.p[2], q.p[1]), q.rgb, True, q.palette) for q in quads]
+        quads = [replace(q, p=(q.p[0], q.p[3], q.p[2], q.p[1]), one_sided=True) for q in quads]
+    # vr-complete (GitHub issue 8, report 5): a 32X course (`flat_scenery`) is drawn in its palette colours, as the 32X draws
+    # it: the arcade's light made its buildings half as bright. And it keeps its small faces: the thinning measures from the
+    # racing line only, and it dropped the hatched line of Sand Park beside the pit lane and pieces of its far roads.
+    if getattr(course, "flat_scenery", False):
+        quads, thin = [replace(q, unlit=True) for q in quads], 0.0
     if not quads:
         raise ConvertError(f"{course.name}: no scenery meshes")
     kept, dropped = thin_roadside(quads, thin, keep_near, far_cut, upright_keep)
@@ -1284,7 +1349,7 @@ def merge_coplanar(quads: list[WorldQuad], upright_only: bool = True, windows: b
                 p = np.array(q.p, float)
                 area[q.rgb] = area.get(q.rgb, 0.0) + 0.5 * float(np.linalg.norm(np.cross(p[2] - p[0], p[3] - p[1])))
             main = max(area, key=area.get)
-            faces = [WorldQuad(q.p, main, q.one_sided, q.palette) for q in faces]
+            faces = [replace(q, rgb=main) for q in faces]
         polys = [[_clean_poly(list(q.p)), q.rgb] for q in faces]
         alive = [len(p[0]) >= 3 for p in polys]
         changed = True
